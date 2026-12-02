@@ -12,10 +12,11 @@ function fixture(){
   vm.runInContext(source.slice(source.indexOf('const effortCatalogs ='),source.indexOf('let instructionEdit =')),context);
   return {control,calls,run:code=>vm.runInContext(code,context),respond:value=>response=value};
 }
-test('only two current models, full labels, legacy selection remains explicit',()=>{
+test('current models, full labels, legacy selection remains explicit',()=>{
   const f=fixture(),html=f.run('modelOptionsHtml("gpt-6.1-sol")');
-  assert.match(html,/selected>GPT-6.1 Sol/);
-  assert.match(html,/>GPT-6 Astra/);
+  for(const model of ['gpt-6.1-sol','gpt-6-astra','gpt-6.2-sol','gpt-6.2-astra']){
+    assert.ok(f.run(`modelOptionsHtml("${model}")`).includes(`value="${model}" selected>${model}</option>`));
+  }
   assert.doesNotMatch(html,/5\.6|gpt-6-sol/);
   assert.match(f.run('modelOptionsHtml("gpt-5.6-sol")'),/selected disabled>gpt-5.6-sol（已停用，请重新选择）/);
 });

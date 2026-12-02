@@ -111,6 +111,7 @@ class DomainJsonMapper {
     putNullable(result, "blockedNotificationGroupId", task.blockedNotificationGroupId);
     result.put("sopId", task.sop.id);
     result.put("sopName", task.sop.name);
+    result.put("dispatchMode", task.sop.dispatchMode);
     putNullable(result, "additionalNotes", task.additionalNotes);
     if (task.dingtalkTarget == null) {
       result.putNull("dingtalkTargetId");

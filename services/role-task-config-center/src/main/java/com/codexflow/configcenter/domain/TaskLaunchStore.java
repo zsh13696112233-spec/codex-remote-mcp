@@ -33,17 +33,22 @@ public class TaskLaunchStore {
 
   @Transactional
   public LaunchReservation reserveLatest(String taskId, String triggerSource) {
-    return reserveLatest(taskId, triggerSource, null);
+    return reserveLatest(taskId, triggerSource, null, null);
+  }
+
+  @Transactional
+  public LaunchReservation reserveLatest(String taskId, String source, String dispatchToken) {
+    return reserveLatest(taskId, source, dispatchToken, null);
   }
 
   @Transactional
   public LaunchReservation reserveLatest(
-      String taskId, String triggerSource, String dispatchToken) {
+      String taskId, String triggerSource, String dispatchToken, String debugExecutorId) {
     TaskDefinitionEntity task = requiredTaskForUpdate(taskId);
     validateStartable(task);
     requireStartSlot(task);
     if ("schedule".equals(triggerSource)) schedules.requireEnabled(taskId, dispatchToken);
-    PreparedRun prepared = workflowRuns.prepareLatest(taskId, triggerSource);
+    PreparedRun prepared = workflowRuns.prepareBound(taskId, triggerSource, null, debugExecutorId);
     if (task.sop.jiraJql == null) task.activeWorkflowId = prepared.workflowId();
     tasks.saveAndFlush(task);
     return new LaunchReservation(task.id, prepared, task.notifyDingTalk);
@@ -51,12 +56,17 @@ public class TaskLaunchStore {
 
   @Transactional
   public LaunchReservation reserveBound(
-      String taskId, String source, tools.jackson.databind.node.ObjectNode binding) {
+      String taskId,
+      String source,
+      tools.jackson.databind.node.ObjectNode binding,
+      String debugExecutorId) {
     TaskDefinitionEntity task = requiredTaskForUpdate(taskId);
     validateStartable(task);
     requireStartSlot(task);
     return new LaunchReservation(
-        task.id, workflowRuns.prepareBound(taskId, source, binding), task.notifyDingTalk);
+        task.id,
+        workflowRuns.prepareBound(taskId, source, binding, debugExecutorId),
+        task.notifyDingTalk);
   }
 
   @Transactional

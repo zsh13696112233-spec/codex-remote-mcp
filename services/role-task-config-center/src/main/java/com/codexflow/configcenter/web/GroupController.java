@@ -22,6 +22,11 @@ public class GroupController {
     return groups.catalog();
   }
 
+  @GetMapping("/schedule-counts")
+  public JsonNode scheduleGroups() {
+    return groups.scheduleGroups();
+  }
+
   @PostMapping
   public JsonNode create(@RequestBody JsonNode body) {
     return groups.save(null, body);

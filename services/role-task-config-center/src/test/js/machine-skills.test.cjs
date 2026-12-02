@@ -78,10 +78,22 @@ test('existing machine dialog leaves remarks to the inline card editor',async()=
   await h.form.onsubmit({preventDefault(){},target:h.form});
   assert.equal(sent.remark,undefined);
 });
-test('new machines can still include a remark at creation',async()=>{
-  const h=setup();h.run('openMachine(null)');let sent;
+test('new machines use the role and group from their management tab',async()=>{
+  const h=setup();h.context.groupState.items=[{id:'g',name:'本组'},{id:'other',name:'其他组'}];
+  h.run('openMachine(null,"executor")');let sent;
+  assert.match(h.dialog.innerHTML,/添加项目组执行机/);
+  assert.doesNotMatch(h.dialog.innerHTML,/name="machineRole"|其他组/);
   h.context.api=async(url,options)=>{sent=JSON.parse(options.body)};
   await h.form.onsubmit({preventDefault(){},target:h.form});assert.equal(sent.remark,'测试机');
+  assert.deepEqual(sent.capabilities,['executor']);
+  assert.equal(sent.groupId,'g');
+
+  h.run('openMachine(null,"supervisor")');
+  assert.match(h.dialog.innerHTML,/添加全局主监督机/);
+  assert.equal(h.form.elements.groupId.disabled,true);
+  await h.form.onsubmit({preventDefault(){},target:h.form});
+  assert.deepEqual(sent.capabilities,['supervisor']);
+  assert.equal(sent.groupId,null);
 });
 
 test('remark edits preserve legacy MCP settings when installation controls are unchanged',async()=>{

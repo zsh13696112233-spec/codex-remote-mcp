@@ -17,7 +17,7 @@ from tests.mock_app_server import MockAppServer
 
 def result(outcome="blocked", jira="succeeded"):
     return {"summary": "已核验；未修改业务代码。", "outcome": outcome,
-            "jiraDeveloper": {"status": "resolved", "accountType": "key", "accountId": "dev-1", "displayName": "开发人", "detail": "实际读取"},
+            "notificationRecipient": {"status": "set", "displayName": "李四", "reason": ""},
             "reason": "缺少产品确认" if outcome != "success" else "", "document": None,
             "jiraComment": {"status": jira, "issueKey": "TEST-1",
                             "reference": "123" if jira == "succeeded" else "", "detail": "测试备注结果"}}
@@ -41,46 +41,54 @@ class OutcomeStoreTests(unittest.TestCase):
         self.store.sync_node_job("serial-demo", node, {
             "status": "completed", "finished_at": utc_now(), "businessResult": value or result()})
 
-    def test_success_jira_context_survives_restart_and_late_results(self):
+    def test_recipient_survives_restart_late_result_and_silent_step(self):
         self.start("automatic")
-        self.sync(value=result("success", "not_applicable"))
-        expected = {"issueKey": "TEST-1", "developerStatus": "resolved", "developerName": "开发人"}
-        self.assertEqual(WorkflowStore(self.store.path).get_workflow("serial-demo")["jiraContext"], expected)
-        late = result("success", "not_applicable")
-        late["jiraComment"]["issueKey"] = "WRONG-2"
-        self.sync(value=late)
-        self.assertEqual(self.store.get_workflow("serial-demo")["jiraContext"], expected)
+        self.sync(value=result("success"))
+        recipient = result()["notificationRecipient"]
+        self.assertEqual(WorkflowStore(self.store.path).get_workflow("serial-demo")["notificationRecipient"], recipient)
+        silent = result("success")
+        silent["notificationRecipient"] = None
+        self.sync(value={**silent, "notificationRecipient": {"status": "clear", "displayName": "", "reason": ""}})
         self.store.prepare_node_dispatch("serial-demo", "b")
-        followup = result("success", "not_applicable")
-        followup["jiraDeveloper"].update(status="not_applicable", accountType="", accountId="", displayName="")
-        self.sync("b", followup)
-        self.assertEqual(self.store.get_workflow("serial-demo")["jiraContext"], expected)
+        self.sync("b", silent)
+        state = self.store.get_workflow("serial-demo")
+        self.assertEqual(state["notificationRecipient"], recipient)
+        self.assertEqual(state["jiraContext"]["developerName"], "")
         self.store.prepare_node_dispatch("serial-demo", "c")
-        followup["jiraDeveloper"].update(status="resolved", accountType="key", accountId="dev-2", displayName="新开发人")
-        self.sync("c", followup)
+        silent["notificationRecipient"] = {"status": "set", "displayName": "王五", "reason": ""}
+        self.sync("c", silent)
         self.store.finish_workflow("serial-demo", supervisor_status="completed", response="已结束", error=None)
-        final = self.store.get_workflow("serial-demo")
-        self.assertEqual(final["jiraContext"]["developerName"], "新开发人")
-        self.assertEqual(final["status"], "completed")
-        self.assertIsNone(final["termination"])
+        self.assertEqual(self.store.get_workflow("serial-demo")["notificationRecipient"]["displayName"], "王五")
 
-    def test_changed_issue_does_not_inherit_developer(self):
+    def test_explicit_cancellation_clears_prior_recipient_on_block(self):
         self.start("automatic")
-        self.sync(value=result("success", "not_applicable"))
+        self.sync(value=result("success"))
         self.store.prepare_node_dispatch("serial-demo", "b")
-        value = result("success", "not_applicable")
-        value["jiraComment"]["issueKey"] = "TEST-2"
-        value["jiraDeveloper"].update(status="unavailable", accountType="", accountId="", displayName="")
+        value = result()
+        value["notificationRecipient"] = {"status": "clear", "displayName": "", "reason": ""}
         self.sync("b", value)
-        self.assertEqual(self.store.get_workflow("serial-demo")["jiraContext"],
-                         {"issueKey": "TEST-2", "developerStatus": "unavailable", "developerName": ""})
+        state = self.store.get_workflow("serial-demo")
+        self.assertIsNone(state["notificationRecipient"])
+        self.assertEqual(state["termination"]["outcome"], "blocked")
+
+    def test_late_inflight_step_cannot_overwrite_blocked_recipient(self):
+        self.start("automatic")
+        with self.store._connect() as db:
+            db.execute("UPDATE workflow_nodes SET status='running' WHERE workflow_id='serial-demo' AND node_id='b'")
+        self.sync(value=result("blocked"))
+        late = result("success")
+        late["notificationRecipient"]["displayName"] = "迟到结果"
+        self.sync("b", late)
+        self.assertEqual(self.store.get_workflow("serial-demo")["notificationRecipient"]["displayName"], "李四")
 
     def test_existing_database_migrates_without_inventing_historical_jira(self):
         self.start("automatic")
         with self.store._connect() as db:
+            db.execute("ALTER TABLE workflows DROP COLUMN notification_recipient_json")
             db.execute("ALTER TABLE workflows DROP COLUMN jira_context_json")
         reopened = WorkflowStore(self.store.path)
         self.assertIsNone(reopened.get_workflow("serial-demo")["jiraContext"])
+        self.assertIsNone(reopened.get_workflow("serial-demo")["notificationRecipient"])
         self.assertEqual(reopened.get_workflow("serial-demo")["status"], "running")
         self.sync(value=result("success", "not_applicable"))
         self.assertEqual(reopened.get_workflow("serial-demo")["jiraContext"]["issueKey"], "TEST-1")
@@ -89,7 +97,7 @@ class OutcomeStoreTests(unittest.TestCase):
         self.start("automatic")
         value = result("success", "not_applicable")
         value["jiraComment"]["issueKey"] = ""
-        value["jiraDeveloper"].update(status="not_applicable", accountType="", accountId="", displayName="")
+        value["notificationRecipient"] = None
         self.sync(value=value)
         self.assertIsNone(self.store.get_workflow("serial-demo")["jiraContext"])
         self.assertIsNone(self.store.get_workflow("serial-demo")["termination"])
@@ -177,18 +185,13 @@ class OutcomeStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.get_workflow("serial-demo")["termination"])
         self.assertIsNotNone(self.store.get_workflow("serial-demo")["pendingAdvance"])
 
-    def test_display_name_instructions_preserve_result_protocol(self):
-        from workflow_outcomes import validate
+    def test_prompt_delegates_recipient_to_sop(self):
         for version in (2, 3, 4, 5):
             for waiting in (False, True):
                 prompt = instruction("w", "n", False, version, defer_blocked=waiting)
-                self.assertIn("displayName 必须填写开发人对象实际返回的显示名", prompt)
-                self.assertIn("平台按显示名精确匹配钉钉人员", prompt)
-                self.assertNotIn("accountType 固定为 name", prompt)
-        for identity_type in ("name", "key", "accountId"):
-            value = result()
-            value["jiraDeveloper"].update(accountType=identity_type, accountId="Developer1")
-            self.assertEqual(validate(value, 2)["jiraDeveloper"]["accountId"], "Developer1")
+                self.assertIn("只要求转交时", prompt)
+                self.assertIn("须确认转交已生效", prompt)
+                self.assertNotIn("Public.Jira.Fields.Developer", prompt)
 
     def test_protocol_and_marker_are_stable(self):
         self.start()
@@ -295,9 +298,9 @@ class OutcomeExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(job.business_result["outcome"], "blocked")
             self.assertEqual(job.response, result()["summary"])
 
-    async def test_success_with_empty_developer_and_detail_completes(self):
+    async def test_success_without_notification_completes(self):
         value = result("success", "not_applicable")
-        value["jiraDeveloper"].update(status="not_applicable", accountType="", accountId="", displayName="", detail="")
+        value["notificationRecipient"] = None
         async with MockAppServer(structured_reply=json.dumps(value)) as server:
             orchestrator = Orchestrator()
             orchestrator.agent_provider = lambda: {"local": AgentConfig.from_dict("local", {"url": server.url, "cwd": str(Path.cwd())})}
@@ -323,7 +326,7 @@ class OutcomeExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_blocked_unavailable_model_result_completes_as_blocked(self):
         value = result()
         value["jiraComment"].update(status="not_applicable", issueKey="", reference="", detail="未锁定工单")
-        value["jiraDeveloper"].update(status="not_applicable", accountType="", accountId="", displayName="", detail="未锁定工单，无法读取")
+        value["notificationRecipient"] = {"status": "unavailable", "displayName": "", "reason": "未找到指定人员"}
         async with MockAppServer(structured_reply=json.dumps(value)) as server:
             orchestrator = Orchestrator()
             orchestrator.agent_provider = lambda: {"local": AgentConfig.from_dict("local", {"url": server.url, "cwd": str(Path.cwd())})}
@@ -331,5 +334,5 @@ class OutcomeExecutionTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(job.completed.wait(), 5)
             self.assertEqual(job.status, "completed")
             self.assertEqual(job.business_result["outcome"], "blocked")
-            self.assertEqual(job.business_result["jiraDeveloper"]["status"], "unavailable")
+            self.assertEqual(job.business_result["notificationRecipient"]["status"], "unavailable")
             self.assertEqual(job.response, value["summary"])

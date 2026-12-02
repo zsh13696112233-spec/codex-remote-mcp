@@ -445,6 +445,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 "handoff_mode": "TEXT NOT NULL DEFAULT 'legacy_text'",
                 "termination_json": "TEXT",
                 "jira_context_json": "TEXT",
+                "notification_recipient_json": "TEXT",
                 "result_protocol_version": "INTEGER NOT NULL DEFAULT 0",
                 "wait_policy_json": "TEXT",
             }.items():
@@ -526,6 +527,10 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                     connection.execute(
                         f"ALTER TABLE supervisor_leases ADD COLUMN {name} {definition}"
                     )
+
+        with self._connect() as connection:
+            # 网关和本机编排进程可能同时启动，在同一写事务内核对和迁移。
+            connection.execute("BEGIN IMMEDIATE")
             event_columns = {
                 row["name"]
                 for row in connection.execute(
@@ -537,12 +542,19 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                     "ALTER TABLE workflow_events ADD COLUMN external_event_id TEXT"
                 )
             # 幂等键只在一个工作流内唯一，避免另一工作流复用相同键时误命中。
-            connection.execute("DROP INDEX IF EXISTS workflow_events_external_id")
-            connection.execute(
+            index_sql = (
                 "CREATE UNIQUE INDEX workflow_events_external_id "
                 "ON workflow_events(workflow_id, external_event_id) "
                 "WHERE external_event_id IS NOT NULL"
             )
+            existing = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='workflow_events' "
+                "AND name='workflow_events_external_id'"
+            ).fetchone()
+            if existing is None or existing["sql"] != index_sql:
+                if existing is not None:
+                    connection.execute("DROP INDEX workflow_events_external_id")
+                connection.execute(index_sql)
             connection.execute(
                 """
                 UPDATE workflow_nodes
@@ -574,6 +586,9 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
         if dispatch_mode not in {"fixed", "group"}:
             raise ValueError("调度方式无效。")
         grouped = dispatch_mode == "group"
+        if "debugExecutorId" in value and (not grouped or not isinstance(value["debugExecutorId"], str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value["debugExecutorId"])):
+            raise ValueError("请选择有效的组内调试执行机。")
         if grouped and not value.get("groupId"):
             raise ValueError("按组调度必须指定分组。")
         raw_nodes = value.get("nodes")
@@ -759,6 +774,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             **({"jiraReservation": binding} if binding else {}),
             **({"jiraRetryOf": retry_of} if retry_of else {}),
             **({"waitPolicy": policy} if policy else {}),
+            **({"debugExecutorId": value["debugExecutorId"]} if "debugExecutorId" in value else {}),
             **({"dispatchMode": "group"} if grouped else {}),
             "workflowId": workflow_id,
             "taskDefinitionId": task_id.strip() if task_id is not None else None,
@@ -827,14 +843,26 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 self._require_task_idle(connection, spec["taskDefinitionId"], spec["workflowId"], parallel_jira=bool(spec.get("jira")))
             if grouped and not connection.execute("SELECT 1 FROM agent_groups WHERE id=? AND deleted_at IS NULL", (spec["groupId"],)).fetchone():
                 raise ValueError("请选择有效分组。")
+            if "debugExecutorId" in spec:
+                selected = connection.execute("""SELECT * FROM registered_agents WHERE id=? AND group_id=?
+                    AND debug_mode=1 AND deleted_at IS NULL AND test_status='passed'""",
+                    (spec["debugExecutorId"], spec["groupId"])).fetchone()
+                if selected is None:
+                    raise ValueError("请选择本组已启用、检测通过的调试执行机。")
+                from agent_registry import AgentRegistry
+                agent = AgentRegistry.config_from_row(selected["id"], selected)
+                if not agent.enabled or "executor" not in agent.capabilities:
+                    raise ValueError("所选调试执行机不可用。")
             if spec.get("groupId") and not grouped:
                 # 与机器改组使用同一 SQLite 写事务，关闭网关预检之后的并发窗口。
                 for agent_id in {spec["supervisorAgentId"], *(node["agentId"] for node in spec["nodes"])}:
                     registered = connection.execute(
-                        "SELECT group_id FROM registered_agents WHERE id=?", (agent_id,)
+                        "SELECT group_id,debug_mode FROM registered_agents WHERE id=?", (agent_id,)
                     ).fetchone()
                     if registered is None or registered["group_id"] != spec["groupId"]:
                         raise ValueError("所选机器必须属于工作流的分组。")
+                    if registered["debug_mode"]:
+                        raise ValueError("固定执行机已开启调试模式，请手动选择调试机或关闭调试模式。")
             try:
                 connection.execute(
                     """
@@ -1556,7 +1584,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                        response, error, created_at, started_at, finished_at,
                        state_version, assistant_job_id, assistant_thread_id,
                        assistant_turn_id, assistant_status, advance_mode,
-                       termination_json, result_protocol_version, jira_context_json
+                       termination_json, result_protocol_version, jira_context_json, notification_recipient_json
                 FROM workflows WHERE workflow_id = ?
                 """,
                 (workflow_id,),
@@ -1567,6 +1595,8 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             from workflow_resources import snapshot as resource_snapshot
             allocation = allocation_snapshot(connection, workflow_id)
             resources = resource_snapshot(connection, workflow_id)
+            from workflow_document_chat import resumable_steps
+            chat_positions = resumable_steps(connection, workflow_id, workflow["status"])
             node_rows = connection.execute(
                 """
                 SELECT workflow_id, node_id, position, agent_id, executor_type,
@@ -1655,7 +1685,8 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 self._artifact_snapshot(row)
             )
         nodes = [self._node_snapshot(row) for row in node_rows]
-        for node in nodes:
+        for row, node in zip(node_rows, nodes):
+            node["canContinueChat"] = row["position"] in chat_positions
             node["documents"] = document_views.get(node["id"], [])
             node["resultRevision"] = revisions.get(node["id"], 0)
             if node["id"] in unchanged:
@@ -1676,6 +1707,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             "name": workflow["name"],
             "status": workflow["status"],
             "termination": json.loads(workflow["termination_json"]) if workflow["termination_json"] else None,
+            "notificationRecipient": json.loads(workflow["notification_recipient_json"]) if workflow["notification_recipient_json"] else None,
             "jiraContext": json.loads(workflow["jira_context_json"]) if workflow["jira_context_json"] else None,
             "failurePolicy": workflow["failure_policy"],
             "advanceMode": workflow["advance_mode"],
@@ -3207,6 +3239,17 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             "threadId": row["thread_id"],
         }
 
+    @staticmethod
+    def _save_node_runtime(connection, workflow_id, node_id, snapshot):
+        if snapshot.get("cwd") or snapshot.get("model"):
+            connection.execute(
+                "INSERT INTO workflow_node_runtime(workflow_id,node_id,attempt_number,cwd,model) "
+                "SELECT workflow_id,node_id,attempt_count,?,? FROM workflow_nodes "
+                "WHERE workflow_id=? AND node_id=? ON CONFLICT(workflow_id,node_id,attempt_number) "
+                "DO UPDATE SET cwd=COALESCE(excluded.cwd,cwd),model=COALESCE(excluded.model,model)",
+                (snapshot.get("cwd"), snapshot.get("model"), workflow_id, node_id),
+            )
+
     def attach_node_job(
         self,
         workflow_id: str,
@@ -3253,6 +3296,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                     node_id,
                 ),
             )
+            self._save_node_runtime(connection, workflow_id, node_id, snapshot)
             connection.execute(
                 "UPDATE workflows SET state_version = state_version + 1 WHERE workflow_id = ?",
                 (workflow_id,),
@@ -3270,6 +3314,13 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                  ).fetchone()["attempt_count"]},
                 timestamp,
             )
+
+    @staticmethod
+    def _apply_notification_recipient(connection: sqlite3.Connection, workflow_id: str, recipient: dict[str, Any] | None) -> None:
+        if recipient is not None:
+            frozen = None if recipient["status"] == "clear" else json.dumps(recipient, ensure_ascii=False)
+            connection.execute("UPDATE workflows SET notification_recipient_json=? WHERE workflow_id=? AND termination_json IS NULL",
+                               (frozen, workflow_id))
 
     def sync_node_job(
         self,
@@ -3350,23 +3401,13 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             if outcome is not None and outcome["jiraComment"]["issueKey"].strip():
                 # 与正式结果同一事务保存展示信息；不从总结猜测，也不改变流程决定。
                 issue_key = outcome["jiraComment"]["issueKey"].strip()
-                developer = outcome.get("jiraDeveloper", {})
                 previous = connection.execute(
                     "SELECT jira_context_json FROM workflows WHERE workflow_id=?", (workflow_id,)
                 ).fetchone()[0]
-                previous = json.loads(previous) if previous else None
-                if not (previous and previous["issueKey"] == issue_key
-                        and developer.get("status", "not_applicable") == "not_applicable"):
-                    context = {
-                        "issueKey": issue_key,
-                        "developerStatus": developer.get("status", "not_applicable"),
-                        "developerName": developer.get("displayName", "")
-                        if developer.get("status") in ("resolved", "multiple") else "",
-                    }
-                    connection.execute(
-                        "UPDATE workflows SET jira_context_json=? WHERE workflow_id=?",
-                        (json.dumps(context, ensure_ascii=False), workflow_id),
-                    )
+                if not previous or json.loads(previous)["issueKey"] != issue_key:
+                    context = {"issueKey": issue_key, "developerStatus": "not_applicable", "developerName": ""}
+                    connection.execute("UPDATE workflows SET jira_context_json=? WHERE workflow_id=?",
+                                       (json.dumps(context, ensure_ascii=False), workflow_id))
             if outcome is not None and (workflow["result_protocol_version"] == 3 or
                     (workflow["result_protocol_version"] in (4, 5) and self.document_enabled(workflow_id, node_id))):
                 from workflow_documents import save_many
@@ -3382,16 +3423,15 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 from workflow_document_chat import bind
                 bind(connection, workflow_id, node_id, old, snapshot, outcome)
             if outcome is not None and outcome["outcome"] == "blocked" and self._wait_policy(connection, workflow_id):
-                if snapshot.get("cwd") or snapshot.get("model"):
-                    connection.execute("INSERT INTO workflow_node_runtime(workflow_id,node_id,attempt_number,cwd,model) SELECT workflow_id,node_id,attempt_count,?,? FROM workflow_nodes WHERE workflow_id=? AND node_id=? ON CONFLICT(workflow_id,node_id,attempt_number) DO UPDATE SET cwd=COALESCE(excluded.cwd,cwd),model=COALESCE(excluded.model,model)", (snapshot.get("cwd"), snapshot.get("model"), workflow_id, node_id))
+                self._save_node_runtime(connection, workflow_id, node_id, snapshot)
                 connection.execute("UPDATE workflow_nodes SET status='waiting',response=?,error=?,finished_at=?,thread_id=COALESCE(?,thread_id),turn_id=COALESCE(?,turn_id) WHERE workflow_id=? AND node_id=?",
                     (outcome["summary"], outcome["reason"], finished_at or utc_now(), snapshot.get("thread_id"), snapshot.get("turn_id"), workflow_id, node_id))
                 self._create_policy_wait(connection, workflow_id, node_id, outcome)
                 return
+            if outcome is not None:
+                self._apply_notification_recipient(connection, workflow_id, outcome.get("notificationRecipient"))
             if outcome is not None and outcome["outcome"] != "success" and not workflow["termination_json"]:
                 termination = {key: outcome[key] for key in ("outcome", "reason", "jiraComment")}
-                if "jiraDeveloper" in outcome:
-                    termination["jiraDeveloper"] = outcome["jiraDeveloper"]
                 termination["nodeId"] = node_id
                 from workflow_outcomes import message
                 text = message(termination)
@@ -3418,14 +3458,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 if outcome is not None:
                     from workflow_document_chat import bind
                     bind(connection, workflow_id, node_id, old, snapshot, outcome)
-            if snapshot.get("cwd") or snapshot.get("model"):
-                connection.execute(
-                    "INSERT INTO workflow_node_runtime(workflow_id,node_id,attempt_number,cwd,model) "
-                    "SELECT workflow_id,node_id,attempt_count,?,? FROM workflow_nodes "
-                    "WHERE workflow_id=? AND node_id=? ON CONFLICT(workflow_id,node_id,attempt_number) "
-                    "DO UPDATE SET cwd=COALESCE(excluded.cwd,cwd),model=COALESCE(excluded.model,model)",
-                    (snapshot.get("cwd"), snapshot.get("model"), workflow_id, node_id),
-                )
+            self._save_node_runtime(connection, workflow_id, node_id, snapshot)
             values = {
                 "status": status,
                 "job_id": snapshot.get("job_id") or old["job_id"],
@@ -3604,7 +3637,8 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             workflow = connection.execute("SELECT status FROM workflows WHERE workflow_id=?", (workflow_id,)).fetchone()
             if not workflow or workflow["status"] not in {"completed", "failed", "cancelled"}:
                 raise ValueError("只能确认已结束运行的遗留占用；运行中的任务请先取消。")
-            claim = connection.execute("SELECT * FROM workflow_machine_claims WHERE agent_id=?", (agent_id,)).fetchone()
+            claim = connection.execute("""SELECT * FROM machine_execution_usage WHERE agent_id=?
+                ORDER BY kind='workflow' DESC LIMIT 1""", (agent_id,)).fetchone()
             if claim and (claim["workflow_id"] != workflow_id or claim["acquired_at"] != acquired_at or claim["state"] != "review"):
                 raise ValueError("机器占用已变化，请刷新列表后核实，不能释放新的运行。")
             confirmed = connection.execute("SELECT 1 FROM workflow_events WHERE workflow_id=? AND external_event_id=?", (workflow_id, event_id)).fetchone()
@@ -3637,12 +3671,14 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
 
     def machine_claims(self) -> dict[str, Any]:
         with self._connect() as connection:
+            # 调度只看独占或待核实的机器；并存时展示整机占用，避免新任务被误释放。
             claims = {row["agent_id"]: {"workflowId": row["workflow_id"], "state": row["state"], "acquiredAt": row["acquired_at"],
                         "stopConfirmationRequired": row["state"] == "review" and bool(row["unconfirmed"])}
                     for row in connection.execute("""SELECT c.*, EXISTS (
                         SELECT 1 FROM workflow_execution_guards g WHERE g.workflow_id=c.workflow_id
                         AND g.agent_id=c.agent_id AND g.stopped=0) AS unconfirmed
-                        FROM workflow_machine_claims c""")}
+                        FROM machine_execution_usage c WHERE c.kind='workflow' OR c.state='review'
+                        ORDER BY c.kind='workflow'""")}
             claims.update({row["agent_id"]: {"workflowId": None, "state": row["state"], "acquiredAt": row["acquired_at"], "kind": "jira_collection" if row["operation_id"].startswith("jira") else "schedule_check"}
                            for row in connection.execute("SELECT * FROM machine_check_claims")})
             return claims

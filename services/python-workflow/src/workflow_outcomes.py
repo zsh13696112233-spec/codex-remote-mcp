@@ -2,7 +2,6 @@
 import copy
 import hashlib
 import json
-import logging
 from typing import Any
 
 from workflow_documents import DOCUMENT_SCHEMA, SEMI_DOCUMENTS_SCHEMA
@@ -31,18 +30,20 @@ SCHEMA_V1 = {
 
 
 SCHEMA = copy.deepcopy(SCHEMA_V1)
-SCHEMA["required"].append("jiraDeveloper")
-SCHEMA["properties"]["jiraDeveloper"] = {
-    "type": "object", "additionalProperties": False,
-    "required": ["status", "accountType", "accountId", "displayName", "detail"],
-    "properties": {
-        "status": {"type": "string", "enum": ["resolved", "empty", "multiple", "unavailable", "not_applicable"],
-                   "description": "阻断时禁止 not_applicable；未锁定唯一工单、无权限或读取失败使用 unavailable，并清空人员信息、说明原因。"},
-        "accountType": {"type": "string", "enum": ["", "accountId", "key", "name"]},
-        "accountId": {"type": "string", "maxLength": 256},
-        "displayName": {"type": "string", "maxLength": 160},
-        "detail": {"type": "string", "maxLength": 2000},
-    },
+SCHEMA["required"].append("notificationRecipient")
+SCHEMA["properties"]["notificationRecipient"] = {
+    "anyOf": [
+        {"type": "null"},
+        {
+            "type": "object", "additionalProperties": False,
+            "required": ["status", "displayName", "reason"],
+            "properties": {
+                "status": {"type": "string", "enum": ["set", "clear", "unavailable"]},
+                "displayName": {"type": "string", "maxLength": 160},
+                "reason": {"type": "string", "maxLength": 500},
+            },
+        },
+    ],
 }
 
 
@@ -125,42 +126,22 @@ def validate(value: Any, version: int = VERSION, *, jira: bool = False, delivery
         raise ValueError("备注成功必须提供 Jira 编号。")
     if value["outcome"] == "blocked" and jira["status"] != "succeeded" and not jira["detail"].strip():
         raise ValueError("必须说明未确认 Jira 备注成功的原因。")
-    if version in (2, 3, 4, 5):
-        developer = value["jiraDeveloper"]
-        if not isinstance(developer, dict) or set(developer) != set(SCHEMA["properties"]["jiraDeveloper"]["required"]):
-            raise ValueError("Jira 开发人结果格式无效。")
-        if developer["status"] not in ("resolved", "empty", "multiple", "unavailable", "not_applicable"):
-            raise ValueError("Jira 开发人读取状态无效。")
-        for key, limit in (("accountId", 256), ("displayName", 160), ("detail", 2000)):
-            if not isinstance(developer[key], str) or len(developer[key]) > limit:
-                raise ValueError("Jira 开发人字段无效或超过容量限制。")
-        if developer["status"] == "resolved":
-            if developer["accountType"] not in ("accountId", "key", "name") or not developer["accountId"].strip() or not jira["issueKey"].strip():
-                raise ValueError("开发人必须来自唯一 Jira 并提供稳定账号标识。")
-        elif developer["accountType"] != "" or developer["accountId"] != "":
-            raise ValueError("无法确定开发人时不得填写账号。")
-        if value["outcome"] == "blocked" and developer["status"] == "not_applicable":
-            raise ValueError("阻断时必须报告开发人读取结果。")
+    recipient = value.get("notificationRecipient")
+    if recipient is not None:
+        if not isinstance(recipient, dict) or set(recipient) != {"status", "displayName", "reason"}:
+            raise ValueError("结束通知对象格式无效。")
+        status, name, reason = recipient["status"], recipient["displayName"], recipient["reason"]
+        if status not in ("set", "clear", "unavailable"):
+            raise ValueError("结束通知对象状态无效。")
+        if not isinstance(name, str) or len(name) > 160 or (bool(name.strip()) != (status == "set")):
+            raise ValueError("指定结束通知对象时须提供唯一人员姓名。")
+        if not isinstance(reason, str) or len(reason) > 500 or (status == "unavailable" and not reason.strip()):
+            raise ValueError("无法确定结束通知对象时须说明原因。")
     return value
 
 
 def parse(text: str, version: int = VERSION, *, jira: bool = False, delivery_version: int = 1) -> dict[str, Any]:
-    value = json.loads(text)
-    developer = value.get("jiraDeveloper") if isinstance(value, dict) else None
-    normalized = (
-        version in (2, 3, 4, 5) and isinstance(developer, dict)
-        and value.get("outcome") == "blocked"
-        and developer.get("status") == "not_applicable"
-        and all(developer.get(key) == "" for key in ("accountType", "accountId", "displayName"))
-        and isinstance(developer.get("detail"), str)
-    )
-    if normalized:
-        developer["status"] = "unavailable"
-    value = validate(value, version, jira=jira, delivery_version=delivery_version)
-    if normalized:
-        # 原始回答保留在执行事件中；日志不包含业务正文或账号。
-        logging.getLogger(__name__).warning("阻断结果开发人状态已规范化：not_applicable -> unavailable。")
-    return value
+    return validate(json.loads(text), version, jira=jira, delivery_version=delivery_version)
 
 
 def instruction(workflow_id: str, node_id: str, capture_document: bool | None, version: int = VERSION, *, defer_blocked: bool = False, advance_mode: str | None = None) -> str:
@@ -195,22 +176,13 @@ def instruction(workflow_id: str, node_id: str, capture_document: bool | None, v
         "reference 为已确认评论编号或链接（没有则空字符串），detail 说明备注结果。"
         "无唯一 Jira、无工具或无权限时不要猜测或重新选单，说明原因；"
         "jiraComment 如实报告停止评论结果，不适用时使用 not_applicable 并说明；该字段不要求新增评论。"
-        + ("凡本步骤处理了唯一 Jira，无论成功或阻断，都在 jiraComment.issueKey 返回该编号，"
-           "并从该 Jira 实际读取 Public.Jira.Fields.Developer 指定的开发人字段，用于结束卡片展示；"
-           "评论 not_applicable 不代表编号或开发人不适用，不为展示新增评论或修改 Jira。"
-           "jiraDeveloper.status 为 resolved/empty/multiple/unavailable；未处理 Jira 的非阻断步骤可为 not_applicable。"
-           "outcome 为 blocked 时禁止使用 not_applicable；未锁定唯一 Jira、无权限或读取失败均用 unavailable，"
-           "accountType、accountId、displayName 留空，detail 说明原因。"
-           "jiraComment 与 jiraDeveloper 状态独立：未锁定工单时评论可为 not_applicable，但开发人必须为 unavailable。"
-           "开发人字段为空时使用 empty；开发人为空、多人、无法获取或不适用均不单独阻断业务。"
-           "detail 尽量说明读取情况，但开发人说明为空不影响结果有效性；不得猜测或补填人员。"
-           "唯一人员使用实际账号字段 accountId、key、name 中可用的稳定标识，并以 accountType 标明类型，"
-           "accountId 填该字段原值，displayName 必须填写开发人对象实际返回的显示名，detail 说明读取结果。"
-           "平台按显示名精确匹配钉钉人员；不得把用户名或拼音填为显示名，不得自行翻译或生成姓名。"
-           "多人时 displayName 填实际读取的姓名列表（不超过160字符），不选择其中一人。"
-           "jiraDeveloper 只报告真实开发人读取结果，不得将其他转交对象填为开发人。"
-           "缺失、多人或读取失败时账号类型和账号填空字符串并说明原因，不猜测，不使用 assignee 或发起人。"
-           "已经因业务必要条件判定 blocked 的，不因开发人读取失败改变该决定；不得选择钉钉群、人员或发送通知。" if version in (2, 3, 4, 5) else "")
+        + ("已处理唯一工单时填写 jiraComment.issueKey，即使本步骤无需评论。"
+           "结束通知和业务转交分别按本步骤实际生效的 SOP 分支执行。"
+           "未提及结束通知或只要求转交时，notificationRecipient 返回 null，保留先前步骤指定的对象。"
+           "明确要求结束时通知个人，用 set 和该人员实际显示名；引用实际接手人时，须确认转交已生效。"
+           "明确取消个人通知用 clear。要求通知却无法确定唯一人员时用 unavailable 并在 reason 简述原因，"
+           "不猜人或沿用旧人。仅 set 填 displayName，其余留空；无需说明时 reason 留空。"
+           "通知由平台统一投递，步骤不自行发送。" if version in (2, 3, 4, 5) else "")
         + ("" if version in (3, 4, 5) else "document 沿用主文档要求。" if capture_document else "document 必须为 null，不采集主文档。")
     )
 

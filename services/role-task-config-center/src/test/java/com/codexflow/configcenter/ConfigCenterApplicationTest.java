@@ -248,10 +248,10 @@ class ConfigCenterApplicationTest extends com.codexflow.configcenter.GroupedFixt
         .contains("name=\"dingtalkTargetType\" value=\"GROUP\"")
         .contains("name=\"dingtalkTargetType\" value=\"PERSON\"")
         .contains("群聊和人员分开选择")
-        .contains("styles.css?v=20261016-run-history")
-        .contains("sync-wait.css?v=20260905")
+        .contains("href=\"styles.css?v=")
+        .contains("href=\"sync-wait.css?v=")
         .contains("id=\"syncWait\"")
-        .contains("app.js?v=20261027-group-dispatch")
+        .contains("src=\"app.js?v=")
         .contains("任务目标")
         .contains("发送给所有步骤")
         .contains("type=\"hidden\" name=\"additionalNotes\"");
@@ -266,7 +266,7 @@ class ConfigCenterApplicationTest extends com.codexflow.configcenter.GroupedFixt
         .contains("/api/dingtalk/targets/directory")
         .contains("data-department-toggle")
         .contains("data-person-search")
-        .contains("function setSyncWait(visible)")
+        .contains("function setSyncWait(visible,")
         .contains("setSyncWait(true)")
         .contains("setSyncWait(false)")
         .contains("人员启用状态已自动保存")
@@ -274,10 +274,10 @@ class ConfigCenterApplicationTest extends com.codexflow.configcenter.GroupedFixt
         .contains("t.targetType===type")
         .contains("taskRequirements")
         .contains("f.additionalNotes.value=\"\"")
-        .contains("button.closest(\"dialog\")?.close()")
+        .contains("button.closest(\"dialog\")")
         .contains("dingtalkTargetId:f.dingtalkTargetId.value||null")
         .contains("notifyDingTalk:f.notifyDingTalk.checked")
-        .contains("首次同步的人员默认停用");
+        .contains("人员“启用”控制普通通知对象选择");
   }
 
   @Test

@@ -2,6 +2,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -65,7 +66,6 @@ class StatisticsTests(unittest.TestCase):
             statistics(self, items=True, page=1, before=5)
 
     def test_sop_filter_uses_that_sops_latest_run_and_rate_excludes_pending(self):
-        import uuid
         repair, acceptance = str(uuid.uuid4()), str(uuid.uuid4())
         self.issue(1)
         self.issue(2)
@@ -80,6 +80,54 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual((selected['summary']['total'], selected['summary']['passed']), (1, 1))
         self.assertEqual(statistics(self, sop_id=repair, items=True)['items'][0]['workflowId'], 'repair')
         self.assertEqual(statistics(self, sop_id=acceptance)['summary']['blocked'], 1)
+
+    def test_sop_stats_count_same_issue_in_each_sop_and_replace_only_retried_sop(self):
+        repair, acceptance, team_a, team_b = [str(uuid.uuid4()) for _ in range(4)]
+        self.issue(1)
+        self.execution('fix', 'completed', '2026-01-01', 'fully_submitted')
+        self.execution('check', 'failed', '2026-01-02', 'abnormal')
+        self.execution('retry', 'running', None, None)
+        with self.connect() as db:
+            db.executemany('INSERT INTO workflow_sop_context VALUES(?,?,?)',
+                           [('fix', repair, '修复'), ('check', acceptance, '验收'), ('retry', acceptance, '验收')])
+            db.executemany('INSERT INTO workflow_allocations VALUES(?,?)',
+                           [('fix', team_a), ('check', team_b), ('retry', team_b)])
+
+        def totals(**filters):
+            return {r['sopId']: (r['total'], r['passed'], r['blocked'])
+                    for r in statistics(self, by_sop=True, **filters)['sopResults']}
+
+        self.assertEqual(totals(), {repair: (1, 1, 0), acceptance: (1, 0, 1)})
+        self.assertEqual(totals(group=team_b), {acceptance: (1, 0, 1)})
+        self.assertEqual(totals(project='OTHER'), {})
+        self.assertEqual(totals(sop_id=repair), {repair: (1, 1, 0)})
+        blocked = statistics(self, by_sop=True, items=True, sop_id=acceptance, category='blocked')['items']
+        self.assertEqual([(r['workflowId'], r['reprocessing'], r['groupIds']) for r in blocked],
+                         [('check', True, [team_b])])
+        with self.connect() as db:
+            db.execute("UPDATE workflows SET status='completed',finished_at='2026-01-03' WHERE workflow_id='retry'")
+        self.results['retry'].update(flowStatus='passed', submissionStatus='none')
+        self.assertEqual(totals(), {repair: (1, 1, 0), acceptance: (1, 1, 0)})
+        self.assertEqual(statistics(self)['summary']['total'], 1)
+        self.assertEqual(statistics(self, by_sop=True, items=True, sop_id=acceptance, category='blocked')['items'], [])
+        passed = statistics(self, by_sop=True, items=True, sop_id=acceptance, category='passed')['items']
+        self.assertEqual([(r['workflowId'], r['reprocessing']) for r in passed], [('retry', False)])
+
+    def test_sop_stats_unknown_history_server_identity_and_unstarted_runs(self):
+        sop = str(uuid.uuid4())
+        for run in ('known', 'first', 'second', 'never-started'):
+            self.execution(run, 'completed', '2026-01-01', 'fully_submitted')
+        with self.connect() as db:
+            db.execute('INSERT INTO workflow_sop_context VALUES(?,?,?)', ('known', sop, '新流程'))
+            db.execute("UPDATE workflow_jira_runs SET server_key='another' WHERE workflow_id='second'")
+            db.execute("UPDATE workflow_jira_runs SET issue_key='TEST-2' WHERE workflow_id='never-started'")
+            db.execute("DELETE FROM jira_execution_history WHERE workflow_id='never-started'")
+        rows = statistics(self, by_sop=True)['sopResults']
+        self.assertEqual({r['sopId']: r['passed'] for r in rows}, {None: 2, sop: 1})
+        first = statistics(self, by_sop=True, items=True, category='passed', page=1, limit=1)
+        second = statistics(self, by_sop=True, items=True, category='passed', page=2, limit=1)
+        self.assertEqual((first['total'], second['total']), (2, 2))
+        self.assertEqual({first['items'][0]['workflowId'], second['items'][0]['workflowId']}, {'first', 'second'})
 
     def test_latest_ended_and_reprocessing(self):
         self.issue(1)

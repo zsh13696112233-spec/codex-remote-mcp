@@ -32,7 +32,7 @@ class TaskScheduleControllerTest {
     mvc.perform(
             post("/api/task-schedules")
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(valid.replace(":40", ":4")))
+                .content(valid.replace(":40", ":0")))
         .andExpect(status().isBadRequest());
     when(store.save(eq("existing"), any())).thenThrow(new ConflictFailure("任务已有配置"));
     mvc.perform(

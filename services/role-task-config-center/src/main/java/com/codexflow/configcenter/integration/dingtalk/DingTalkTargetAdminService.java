@@ -21,9 +21,9 @@ public class DingTalkTargetAdminService {
     this.transport = transport;
   }
 
-  public List<DingTalkTargetDirectory.TargetView> list() {
+  public List<DingTalkTargetDirectory.TargetView> list(String type) {
     String clientId = settings.current().clientId();
-    return clientId.isBlank() ? List.of() : targets.list(clientId);
+    return clientId.isBlank() ? List.of() : targets.list(clientId, type);
   }
 
   public DingTalkTargetDirectory.SyncResult syncPeople() {

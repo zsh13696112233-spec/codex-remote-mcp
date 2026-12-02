@@ -23,6 +23,23 @@ test('Jira ledger separates workflow completion from submission and escapes resu
   assert.doesNotMatch(submitted,/&lt;r123&gt;/);
   assert.match(vm.runInContext('jiraDetailHtml(rows[0])',ctx),/&lt;r123&gt;/);
 });
+test('运行历史列表和详情按整分钟显示本次运行时长',()=>{
+  const ctx=context();
+  vm.runInContext("Date.now=()=>Date.parse('2026-11-18T12:05:59Z')",ctx);
+  ctx.row={createdAt:'2026-11-18T12:00:00Z',status:'running'};
+  for(const [status,finishedAt,expected] of [
+    ['running',null,'5 分钟'],
+    ['completed','2026-11-18T12:02:30Z','2 分钟'],
+    ['failed',null,'未记录']
+  ]){
+    Object.assign(ctx.row,{status,finishedAt});
+    for(const render of ['jiraRowsHtml([row])','jiraDetailHtml(row)']){
+      const html=vm.runInContext(render,ctx);
+      assert.ok(html.includes('运行时长')&&html.includes(expected));
+      assert.doesNotMatch(html,/2026-11-18|开始时间|结束时间/);
+    }
+  }
+});
 test('Jira ledger shows no work and interrupted claims separately',()=>{
   const ctx=context();
   ctx.row={status:'completed',outcome:'no_task'};
@@ -89,7 +106,7 @@ test('background refresh keeps buttons enabled and reuses unchanged rows and act
   resolve({items:[h.row],nextCursor:5});await refresh;
   assert.equal(h.body().children[0],row);assert.equal(row.children[7],actions);
   assert.equal(h.container.replacements,replacements);assert.equal(h.container.scrollLeft,140);
-  assert.deepEqual(h.elements['#jiraRefresh'].writes,[false]);
+  assert.ok(!h.elements['#jiraRefresh'].writes.includes(true));
   h.ctx.api=async()=>({items:[{...h.row,status:'completed'}],nextCursor:5});await h.run('loadJiraRuns({background:true})');
   assert.equal(h.body().children[0],row);assert.equal(row.children[7],actions);assert.match(row.children[4].innerHTML,/流程已结束/);
 });
@@ -138,7 +155,7 @@ test('retry details distinguish explicit non-submission and escape reasons',()=>
 });
 
 test('center views show one panel while preserving filter input and accessible selection',()=>{
-  const elements={'#jiraPool':{},'#jiraCollections':{},'#jiraHistoryPanel':{},'#poolProject':{value:'TEST'}};
+  const elements={'#jiraPool':{},'#poolNotice':{},'#jiraCollections':{},'#jiraHistoryPanel':{},'#poolProject':{value:'TEST'}};
   const buttons=['pool','collections','history'].map(view=>({dataset:{jiraView:view},setAttribute(name,value){this[name]=value}}));
   const ctx=context({$:id=>elements[id],document:{addEventListener(){},querySelectorAll:()=>buttons}});
   for(const view of ['collections','history','pool']){
@@ -152,7 +169,7 @@ test('center views show one panel while preserving filter input and accessible s
 });
 
 function poolFixture() {
-  const elements=Object.fromEntries(['#jiraPool','#poolNext','#poolProjects','#poolSchedules','#poolItems','#poolCollections','#poolNotice'].map(id=>[id,{innerHTML:'',textContent:'',querySelector:()=>null}]));
+  const elements=Object.fromEntries(['#jiraPool','#poolNext','#poolProjects','#poolItems','#poolCollections','#poolNotice'].map(id=>[id,{innerHTML:'',textContent:'',querySelector:()=>null}]));
   elements['#jiraHistorySop']={value:''};
   const result={projects:[],schedules:[],items:[],collections:[],nextCursor:null};
   const ctx=context({URLSearchParams,state:{page:'jira'},groupState:{selected:'g'},$:id=>elements[id],api:async()=>result});
@@ -169,7 +186,7 @@ test('pool renders merged sources with Jira issue link and latest collection tim
   assert.equal((html.match(/<tr>/g)||[]).length,2);
   assert.match(html,/<th>最近采集<\/th>/);
   assert.match(html,/<th>执行轮数<\/th>/);
-  assert.match(html,/<td>2 轮<\/td>/);
+  assert.match(html,/<td data-label="执行轮数">2 轮<\/td>/);
   assert.match(html,/最近采集时间/);
   assert.match(html,/原执行时间/);
   assert.match(html,/&lt;来源一&gt;/);
@@ -216,7 +233,7 @@ test('pool uses a single view action and lists every execution inside the dialog
   assert.equal((html.match(/data-pool-executions=/g)||[]).length,1);
   assert.match(html,/data-pool-executions="42"/);
   assert.match(html,/>查看<\/button>/);
-  assert.match(html,/<td>4 轮<\/td>/);
+  assert.match(html,/<td data-label="执行轮数">4 轮<\/td>/);
   assert.doesNotMatch(html,/首次执行|第 1 次重试|隐藏原因|共 4 条/);
   const list=vm.runInContext('jiraExecutionListHtml(row)',ctx);
   assert.match(list,/共 4 条/);
@@ -263,10 +280,20 @@ test('execution dialog separates trigger reason from current blocking and keeps 
   await h.run('loadJiraPool()');
   assert.equal(dialog.open,false);
 });
+test('项目明细在执行中后显示单组机器数，多个来源组逐行展示',()=>{
+  const ctx=context();
+  ctx.project={project:'TEST',pending:2,running:1,lastCollectedAt:'now',
+    executorGroups:[{groupName:'<一组>',normal:3,debug:2}]};
+  const single=vm.runInContext('jiraProjectRowHtml(project)',ctx);
+  assert.match(single,/执行中 1<\/span>\s*<span>&lt;一组&gt; · 执行机 5 台（普通 3 · 调试 2）/);
+  ctx.project.executorGroups.push({groupName:'二组',normal:0,debug:0});
+  const multi=vm.runInContext('jiraProjectRowHtml(project)',ctx);
+  assert.match(multi,/<div class="jira-project-groups"><span>&lt;一组&gt; · 执行机 5 台（普通 3 · 调试 2）<\/span><span>二组 · 执行机 0 台（普通 0 · 调试 0）/);
+  assert.equal((multi.match(/待分配/g)||[]).length,1);
+});
 test('pool refresh preserves overview disclosure state and uses only submitted filters',async()=>{
   const h=poolFixture();
   h.elements['#poolProjects'].querySelector=()=>({open:true});
-  h.elements['#poolSchedules'].querySelector=()=>({open:true});
   h.elements['#poolProject']={value:'UNSUBMITTED'};
   h.run("poolFilters={project:'TEST',task:'任务',state:'pending'};jiraView='collections'");
   let request;
@@ -276,7 +303,6 @@ test('pool refresh preserves overview disclosure state and uses only submitted f
   assert.equal(query.get('project'),'TEST');
   assert.equal(query.get('task'),'任务');
   assert.match(h.elements['#poolProjects'].innerHTML,/<details class="jira-project-list" open>/);
-  assert.match(h.elements['#poolSchedules'].innerHTML,/<details open>/);
   assert.equal(h.run('jiraView'),'collections');
   assert.equal(h.elements['#poolProject'].value,'UNSUBMITTED');
 });
@@ -382,7 +408,7 @@ test('pool duration retains the latest execution while queued and never sums rou
     {status:'completed',startedAt:'2026-11-05T02:00:00Z',finishedAt:'2026-11-06T03:02:59Z'}
   ]};
   assert.equal(vm.runInContext('jiraPoolDuration(row)',ctx),'1502 分钟');
-  assert.match(vm.runInContext('jiraPoolRowHtml(row)',ctx),/<td>1502 分钟<\/td>/);
+  assert.match(vm.runInContext('jiraPoolRowHtml(row)',ctx),/<td data-label="最近运行耗时">1502 分钟<\/td>/);
 });
 test('pool duration includes waiting and updates in whole minutes until ended',()=>{
   let now=Date.parse('2026-11-05T02:00:59Z');
@@ -469,15 +495,16 @@ test('single-SOP group defaults to scoped data and preserves explicit all-SOP se
  h.elements['#poolSop']={value:'',innerHTML:''};
  h.result.sops=[{sopId:'repair',sopName:'修复'}];
  h.result.items=[{issue_key:'TEST-1',sources:[]}];
- h.ctx.api=async url=>{urls.push(url);return h.result};
+ h.ctx.api=async url=>{urls.push(url);return {...h.result,effectiveSopId:url.includes('autoSelectSop=true')?'repair':''}};
  await h.run('loadJiraPool()');
- assert.equal(urls.length,2);
- assert.match(urls[1],/sopId=repair/);
+ assert.equal(urls.length,1);
+ assert.match(urls[0],/autoSelectSop=true/);
  assert.equal(h.elements['#poolSop'].value,'repair');
  assert.doesNotMatch(h.elements['#poolItems'].innerHTML,/SOP 流程 \/ 来源/);
  h.run("poolFilters.sopId=''");
  await h.run('loadJiraPool(null)');
- assert.equal(urls.length,3);
+ assert.equal(urls.length,2);
+ assert.match(urls[1],/autoSelectSop=false/);
  assert.match(h.elements['#poolItems'].innerHTML,/SOP 流程 \/ 来源/);
 });
 test('all groups and multiple SOPs retain the all-SOP default',async()=>{
@@ -494,18 +521,19 @@ test('all groups and multiple SOPs retain the all-SOP default',async()=>{
 
 test('pool summary follows filters inside pool and refresh stays above panels',()=>{
   const html=vm.runInContext('jiraCenterHtml()',context());
+  assert.match(html,/data-jira-view="sopStats"[^>]*>SOP 统计/);
   assert.doesNotMatch(html,/领取概览|class="jira-overview"/);
   assert.ok(html.indexOf('id="jiraRefresh"')<html.indexOf('id="jiraPool"'));
   const pool=html.slice(html.indexOf('id="jiraPool"'),html.indexOf('id="jiraCollections"'));
   assert.ok(pool.indexOf('id="poolFilters"')<pool.indexOf('id="poolProjects"'));
   assert.ok(pool.indexOf('id="poolProjects"')<pool.indexOf('id="poolItems"'));
-  assert.match(pool,/当前筛选/);assert.match(pool,/id="poolSchedules"/);
+  assert.match(pool,/当前筛选/);assert.doesNotMatch(pool,/poolSchedules|SOP 定时运行/);
 });
 test('shared refresh loads only the selected view and prevents duplicate clicks',async()=>{
   const button={disabled:false},calls=[];
   const ctx=context({$:()=>button,calls});
-  vm.runInContext("loadJiraPool=async()=>calls.push('pool');loadJiraRuns=async()=>calls.push('history');loadJiraStatistics=async()=>calls.push('statistics')",ctx);
-  for(const [view,expected] of [['pool','pool'],['collections','pool'],['history','history'],['statistics','statistics'],['developers','statistics']]){
+  vm.runInContext("loadJiraPool=async()=>calls.push('pool');loadJiraRecords=async()=>calls.push('records');loadJiraRuns=async()=>calls.push('history');loadJiraStatistics=async()=>calls.push('statistics')",ctx);
+  for(const [view,expected] of [['pool','pool'],['collections','records'],['history','history'],['statistics','statistics'],['sopStats','statistics'],['developers','statistics']]){
     calls.length=0;
     await vm.runInContext(`jiraView='${view}';refreshJiraView()`,ctx);
     assert.deepEqual(calls,[expected]);assert.equal(button.disabled,false);
@@ -516,4 +544,90 @@ test('shared refresh loads only the selected view and prevents duplicate clicks'
   vm.runInContext("loadJiraStatistics=async()=>{throw new Error('failed')}",ctx);
   await assert.rejects(vm.runInContext('refreshJiraView()',ctx),/failed/);
   assert.equal(button.disabled,false);
+});
+
+
+test('SOP options retain configured selection and remove deleted historical selection',()=>{
+ const select={value:'removed',innerHTML:''};
+ const ctx=context({$:()=>select});
+ ctx.options=[{sopId:'current',sopName:'当前名称'}];
+ assert.equal(vm.runInContext("updateJiraSopOptions('#poolSop',options)",ctx),true);
+ assert.equal(select.value,'');assert.doesNotMatch(select.innerHTML,/removed|历史 SOP/);
+ select.value='current';
+ assert.equal(vm.runInContext("updateJiraSopOptions('#poolSop',options)",ctx),false);
+ assert.equal(select.value,'current');
+});
+
+test('deleted SOP pool filter is cleared and fetched again without restoring history option',async()=>{
+ const h=poolFixture(),urls=[];
+ h.elements['#poolSop']={value:'deleted',innerHTML:''};h.result.sops=[];
+ h.ctx.api=async u=>{urls.push(u);return h.result};
+ h.run("poolFilters={project:'',task:'',state:'',sopId:'deleted'};poolSopInitialized=true");
+ await h.run('loadJiraPool()');
+ assert.equal(urls.length,2);assert.match(urls[0],/sopId=deleted/);
+ assert.equal(new URL(urls[1],'http://localhost').searchParams.get('sopId'),'');
+ assert.equal(h.elements['#poolSop'].value,'');
+});
+
+test('polling requests only the active tab and a late pool result cannot change the next tab',async()=>{
+ let tick;
+ const calls=[];
+ const ctx=context({calls,$:()=>({}),state:{page:'jira'},document:{hidden:false},setInterval:fn=>{tick=fn}});
+ vm.runInContext("loadJiraPool=async()=>calls.push('pool');loadJiraRecords=async()=>calls.push('records');loadJiraRuns=async()=>calls.push('history');loadJiraStatistics=async()=>calls.push('statistics')",ctx);
+ for(const [tab,expected] of [['pool','pool'],['history','history'],['developers','statistics']]){
+   vm.runInContext('jiraView='+JSON.stringify(tab),ctx);calls.length=0;tick();assert.deepEqual(calls,[expected]);
+ }
+ const h=poolFixture();let finish;
+ h.ctx.api=()=>new Promise(r=>finish=r);
+ const pending=h.run('loadJiraPool()');
+ h.run("jiraView='history'");finish(h.result);
+ assert.equal(await pending,false);assert.equal(h.run('poolLoaded'),false);
+});
+
+test('history restores a deleted SOP filter to the first page using only history requests',async()=>{
+  const h=listFixture(),requests=[];
+  h.elements['#jiraHistorySop']={value:'deleted',innerHTML:''};
+  h.run("jiraView='history';jiraPage('history').page=3");
+  h.ctx.api=async url=>{
+    requests.push(new URL(url,'http://localhost'));
+    return {items:[],sops:[{sopId:'available',sopName:'可选流程'}]};
+  };
+  assert.equal(await h.run('loadActiveJiraView()'),true);
+  assert.deepEqual(requests.map(u=>[u.pathname,u.searchParams.get('sopId'),u.searchParams.get('page')]),[
+    ['/api/jira-runs','deleted','3'],['/api/jira-runs','','1']
+  ]);
+  assert.match(h.elements['#jiraHistorySop'].innerHTML,/可选流程/);
+  assert.equal(h.elements['#jiraHistorySop'].value,'');
+});
+
+test('账号采集展开显示各 SOP，未出结果显示横线，已完成零单显示零',()=>{
+  const h=poolFixture();
+  h.ctx.row={requestId:'a',accountPoll:true,accountName:'账号<一>',createdAt:'2026-11-24T01:00:00Z',finishedAt:null,
+    state:'collecting',count:0,sopResults:[{sopName:'<计划>',state:'collecting',count:0,reason:'<提示>'}]};
+  let html=h.run("recordTableHtml([row],'poll')");
+  assert.match(html,/账号&lt;一&gt;/);
+  assert.match(html,/aria-expanded="false"/);assert.match(html,/class="jira-record-detail" hidden/);
+  assert.match(html,/采集中/);assert.match(html,/&lt;计划&gt;/);assert.match(html,/&lt;提示&gt;/);
+  assert.doesNotMatch(html,/<td>0<\/td>/);
+  h.run("expandedRecords.add('a');row.state='ready';row.finishedAt='2026-11-24T01:00:04Z'");
+  html=h.run("recordTableHtml([row],'poll')");
+  assert.match(html,/aria-expanded="true"/);assert.match(html,/<td>4 秒<\/td>/);assert.match(html,/<td>0<\/td>/);
+  h.ctx.old={requestId:'old',sopName:'原任务',state:'ready',count:1};
+  assert.match(h.run("recordTableHtml([old],'poll')"),/历史任务采集/);
+  assert.doesNotMatch(h.run("recordTableHtml([old],'poll')"),/data-record-expand/);
+});
+test('派发单独请求与分页，迟到的账号结果不能覆盖派发列表',async()=>{
+  const h=poolFixture(),urls=[];
+  h.elements['#recordNotice']={textContent:''};
+  h.run("jiraView='collections';jiraPage('dispatch').page=3");
+  let resolve;
+  h.ctx.api=url=>{urls.push(url);return new Promise(r=>resolve=r)};
+  const pending=h.run('loadActiveJiraView()');
+  h.run("recordKind='dispatch'");
+  h.ctx.api=async url=>{urls.push(url);return {items:[{source:'schedule',state:'waiting',count:0,sopName:'计划',name:'定时任务'}]}};
+  assert.equal(await h.run('loadActiveJiraView()'),true);
+  resolve({items:[]});assert.equal(await pending,false);
+  assert.match(urls[0],/jira-collections\?kind=poll/);assert.match(urls[1],/kind=dispatch/);assert.match(urls[1],/page=3/);
+  const html=h.elements['#poolCollections'].innerHTML;
+  assert.match(html,/定时任务/);assert.match(html,/等待采集结果/);assert.doesNotMatch(html,/<td>0<\/td>/);
 });

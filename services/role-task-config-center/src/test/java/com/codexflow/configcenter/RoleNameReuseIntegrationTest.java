@@ -1,6 +1,8 @@
 package com.codexflow.configcenter;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 import com.codexflow.configcenter.domain.ConfigService;
 import com.codexflow.configcenter.domain.ConflictFailure;
@@ -11,7 +13,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.context.WebApplicationContext;
 
 @SpringBootTest
 @Transactional
@@ -39,6 +43,30 @@ class RoleNameReuseIntegrationTest extends GroupedFixtureSupport {
     entityManager.clear();
     assertThat(jdbc.queryForObject("SELECT duty FROM codex_sop_roles WHERE id=?", String.class, id))
         .isEqualTo(updated);
+  }
+
+  @Test
+  void catalogOmitsDutyAndEditorReadsCurrentDetail(@Autowired WebApplicationContext web)
+      throws Exception {
+    var mvc = MockMvcBuilders.webAppContextSetup(web).build();
+    String duty = "完整职责".repeat(1000);
+    String id =
+        service
+            .createRole(grouped(new RoleSaveRequest("列表测试", duty, false, null)))
+            .path("id")
+            .asText();
+    String row = "$[?(@.id == '" + id + "')]";
+    mvc.perform(get("/api/roles/summaries"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath(row).isNotEmpty())
+        .andExpect(jsonPath("$[*].duty").isEmpty());
+    mvc.perform(get("/api/roles/{id}", id))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.duty").value(duty))
+        .andExpect(jsonPath("$.version").isNumber());
+    service.deleteRole(id);
+    mvc.perform(get("/api/roles/summaries")).andExpect(jsonPath(row).isEmpty());
+    mvc.perform(get("/api/roles/{id}", id)).andExpect(status().isNotFound());
   }
 
   @Test

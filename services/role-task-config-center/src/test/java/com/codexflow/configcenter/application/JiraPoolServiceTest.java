@@ -44,15 +44,92 @@ class JiraPoolServiceTest {
             "pending",
             "",
             new JiraPagination(2, 20),
-            new JiraPagination(3, 50));
+            new JiraPagination(3, 50),
+            false);
     assertEquals(61, result.path("total").asInt());
     verify(gateway)
         .get(
             "/jira-pool?groupId=&project=TEST&task=%E4%BB%BB%E5%8A%A1&state=pending&page=2&pageSize=20&collectionPage=3&collectionPageSize=50");
-    service.statistics("", "TEST", "passed", "A&B", null, true, "", new JiraPagination(3, 100));
+    service.statistics(
+        "", "TEST", "passed", "A&B", null, true, "", new JiraPagination(3, 100), true);
     verify(gateway)
         .get(
-            "/jira-statistics/items?groupId=&project=TEST&category=passed&developer=A%26B&page=3&pageSize=100");
+            "/jira-statistics/items?groupId=&project=TEST&category=passed&developer=A%26B&page=3&pageSize=100&bySop=true");
+  }
+
+  @Test
+  void boardAndStatisticsUseConfiguredOptionsInsteadOfGatewayHistory() {
+    var options = JsonNodeFactory.instance.arrayNode();
+    options.addObject().put("sopId", "configured").put("sopName", "当前名称");
+    when(requests.sopOptions("group")).thenReturn(options);
+    when(gateway.get(anyString()))
+        .thenAnswer(
+            invocation -> {
+              var result = node();
+              result.putArray("sops").addObject().put("sopId", "deleted-history");
+              return result;
+            });
+    assertEquals(options, service.board("group", null, "", "", "").path("sops"));
+    assertEquals(options, service.statistics("group", "", "", "", null, false).path("sops"));
+    assertEquals(options, service.statistics("group", "", "", "", null, true).path("sops"));
+  }
+
+  @Test
+  void firstGroupVisitSelectsSingleConfiguredSopBeforeGatewayQuery() {
+    String sop = java.util.UUID.randomUUID().toString();
+    var options = JsonNodeFactory.instance.arrayNode();
+    options.addObject().put("sopId", sop);
+    when(requests.sopOptions("group")).thenReturn(options);
+    when(gateway.get(anyString())).thenAnswer(invocation -> node());
+    var page = new JiraPagination(3, 20);
+    var first = service.board("group", null, "", "", "", "", page, page, true);
+    assertEquals(sop, first.path("effectiveSopId").asText());
+    verify(gateway)
+        .get(
+            "/jira-pool?groupId=group&project=&task=&state=&sopId="
+                + sop
+                + "&page=1&pageSize=20&collectionPage=1&collectionPageSize=20");
+
+    var explicitAll = service.board("group", null, "", "", "", "", page, page, false);
+    assertEquals("", explicitAll.path("effectiveSopId").asText());
+    verify(gateway)
+        .get(
+            "/jira-pool?groupId=group&project=&task=&state="
+                + "&page=3&pageSize=20&collectionPage=3&collectionPageSize=20");
+    verifyNoMoreInteractions(gateway);
+  }
+
+  @Test
+  void historyIncludesConfiguredFiltersWithoutReadingThePool() {
+    var page = new JiraPagination(1, 10);
+    var options = JsonNodeFactory.instance.arrayNode();
+    options.addObject().put("sopId", "configured");
+    when(requests.sopOptions("group")).thenReturn(options);
+    when(workflows.jiraRuns("group", null, "", page)).thenReturn(node());
+    assertEquals(options, service.history("group", null, "", page).path("sops"));
+    verifyNoInteractions(gateway);
+  }
+
+  @Test
+  void collectionsForwardViewAndFiltersAndReturnConfiguredSops() {
+    var sop = java.util.UUID.randomUUID().toString();
+    var options = JsonNodeFactory.instance.arrayNode();
+    when(requests.sopOptions("group")).thenReturn(options);
+    when(gateway.get(anyString())).thenAnswer(invocation -> node());
+    for (String kind : java.util.List.of("poll", "dispatch")) {
+      var result = service.collections("group", sop, kind, new JiraPagination(2, 20));
+      assertEquals(options, result.path("sops"));
+      verify(gateway)
+          .get(
+              "/jira-collections?groupId=group&sopId="
+                  + sop
+                  + "&kind="
+                  + kind
+                  + "&page=2&pageSize=20");
+    }
+    org.junit.jupiter.api.Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () -> service.collections("group", sop, "invalid", new JiraPagination(1, 10)));
   }
 
   @Test
@@ -76,7 +153,8 @@ class JiraPoolServiceTest {
     var actual = service.statistics("", "TEST", "passed", "A&B", 7L, true);
     assertEquals(
         "/monitor?workflowId=final", actual.path("items").get(0).path("monitorUrl").asText());
-    verifyNoInteractions(requests, workflows);
+    verify(requests).sopOptions("");
+    verifyNoInteractions(workflows);
   }
 
   @Test
@@ -171,6 +249,7 @@ class JiraPoolServiceTest {
         new TaskLaunchStore.LaunchReservation("task", new PreparedRun("run", node()), false);
     when(requests.prepare(eq("r"), any())).thenReturn(prepared);
     service.advance("r");
+    verify(requests).collectionReady("r");
     verify(workflows).submitReservation(eq(prepared), eq("schedule"), anyString());
     verify(requests).dispatched("r", false);
     verify(gateway).post(eq("/jira-collections"), any());

@@ -65,8 +65,8 @@ public class MachineService {
     return groups.modelCatalog(id);
   }
 
-  public JsonNode updateDebugPriority(String id, JsonNode body) {
-    return gateway.put("/agents/" + segment(id) + "/debug-priority", body);
+  public JsonNode updateDebugMode(String id, JsonNode body) {
+    return gateway.put("/agents/" + segment(id) + "/debug-mode", body);
   }
 
   public JsonNode updateRemark(String id, JsonNode body) {

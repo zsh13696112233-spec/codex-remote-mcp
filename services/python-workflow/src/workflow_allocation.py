@@ -21,6 +21,12 @@ def decode(row: sqlite3.Row) -> dict[str, Any]:
     return json.loads(zlib.decompress(row["spec_zlib"]).decode()) if row["spec_zlib"] is not None else json.loads(row["spec_json"])
 
 
+def matches_selection(candidate, selected: str | None) -> bool:
+    if selected is None:
+        return not candidate["debug_mode"]
+    return bool(candidate["debug_mode"]) and candidate["id"] == selected
+
+
 def select_executor(db: sqlite3.Connection, workflow_id: str, supervisor_id: str, timestamp: str, eligible: set[str] | None = None) -> bool:
     """在领取监督租约的同一个事务中完成整项资源分配。"""
     from agent_registry import AgentRegistry
@@ -40,10 +46,13 @@ def select_executor(db: sqlite3.Connection, workflow_id: str, supervisor_id: str
     if spec.get("jira") and not compatible_agent(supervisor_config):
         return False
     candidates = db.execute("""SELECT * FROM registered_agents WHERE group_id=?
-        AND deleted_at IS NULL AND test_status='passed' AND id<>? ORDER BY debug_priority DESC, id""",
+        AND deleted_at IS NULL AND test_status='passed' AND id<>? ORDER BY id""",
                             (allocation["group_id"], supervisor_id)).fetchall()
     compatible = False
+    selected = spec.get("debugExecutorId")
     for candidate in candidates:
+        if not matches_selection(candidate, selected):
+            continue
         agent = AgentRegistry.config_from_row(candidate["id"], candidate)
         if not agent.enabled or "executor" not in agent.capabilities:
             continue
@@ -64,6 +73,8 @@ def select_executor(db: sqlite3.Connection, workflow_id: str, supervisor_id: str
                    (candidate["id"], agent.cwd, workflow_id))
         return True
     reason = "等待本组满足全部步骤要求的空闲执行机。" if compatible else "组内没有已启用、检测通过且满足步骤权限的执行机。"
+    if selected:
+        reason = "等待所选调试执行机空闲并满足任务要求。"
     changed = db.execute("UPDATE workflow_allocations SET waiting_reason=? WHERE workflow_id=? AND waiting_reason<>?", (reason, workflow_id, reason)).rowcount
     if changed:
         db.execute("UPDATE workflows SET state_version=state_version+1 WHERE workflow_id=?", (workflow_id,))

@@ -41,11 +41,12 @@ public class WorkflowRunStore {
 
   @Transactional
   public PreparedRun prepareLatest(String taskId, String triggerSource) {
-    return prepareBound(taskId, triggerSource, null);
+    return prepareBound(taskId, triggerSource, null, null);
   }
 
   @Transactional
-  public PreparedRun prepareBound(String taskId, String triggerSource, ObjectNode binding) {
+  public PreparedRun prepareBound(
+      String taskId, String triggerSource, ObjectNode binding, String debugExecutorId) {
     if (!java.util.Set.of("web", "schedule", "dingtalk").contains(triggerSource))
       throw new IllegalArgumentException("运行来源无效。");
     TaskDefinitionEntity task = findTask(taskId, false);
@@ -55,11 +56,17 @@ public class WorkflowRunStore {
     String groupName = groups.require(task.groupId);
     GroupService.same(task.groupId, task.sop.groupId);
     for (SopStepEntity step : task.sop.steps) GroupService.same(task.groupId, step.role.groupId);
-    ObjectNode payload = workflowPayload(task, workflowId);
+    ObjectNode payload = workflowPayload(task, workflowId, debugExecutorId != null);
+    if (debugExecutorId != null) selectDebugExecutor(payload, debugExecutorId);
     if (binding != null) payload.set("jiraReservation", binding.deepCopy());
     ObjectNode snapshot = taskSnapshot(task, payload);
     snapshot.put("groupName", groupName);
     return persistPrepared(task, null, payload, snapshot, triggerSource);
+  }
+
+  void selectDebugExecutor(ObjectNode spec, String id) {
+    groups.requireDebugExecutor(spec.path("groupId").asText(), id);
+    spec.put("debugExecutorId", id);
   }
 
   public void lockConfiguration() {
@@ -122,7 +129,9 @@ public class WorkflowRunStore {
   @Transactional(readOnly = true)
   public ObjectNode jiraSchedulingSpec(String taskId) {
     TaskDefinitionEntity task = findTask(taskId, false);
-    return task.sop.jiraJql == null ? null : workflowPayload(task, UUID.randomUUID().toString());
+    return task.sop.jiraJql == null
+        ? null
+        : workflowPayload(task, UUID.randomUUID().toString(), false);
   }
 
   /** 同批新运行自带任务归属，不互相等待升级登记；真正缺少归属的旧快照仍须先登记。 */
@@ -372,7 +381,8 @@ public class WorkflowRunStore {
   }
 
   /** 将任务定义及其 SOP 步骤转换为工作流网关请求载荷。 */
-  private ObjectNode workflowPayload(TaskDefinitionEntity task, String workflowId) {
+  private ObjectNode workflowPayload(
+      TaskDefinitionEntity task, String workflowId, boolean selectedExecutor) {
     if (task.sop.steps.isEmpty()) {
       throw new ConflictFailure("所选 SOP 没有可执行步骤，请先编辑并保存 SOP。");
     }
@@ -391,7 +401,7 @@ public class WorkflowRunStore {
     }
     root.put("groupId", task.groupId);
     root.put("name", task.name);
-    boolean grouped = "group".equals(task.sop.dispatchMode);
+    boolean grouped = selectedExecutor || "group".equals(task.sop.dispatchMode);
     if (grouped) root.put("dispatchMode", "group");
     else root.put("supervisorAgentId", task.sop.supervisorAgentId);
     root.put("failurePolicy", "stop");

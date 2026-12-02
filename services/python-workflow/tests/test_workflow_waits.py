@@ -105,11 +105,15 @@ class WaitTests(unittest.TestCase):
         self.store.prepare_wait_execution("serial-demo", gate["gateId"])
         self.store.attach_node_job("serial-demo", "a", {"job_id": "job-a", "thread_id": "thread-a", "status": "running"})
         new_gate = self.sync(result("blocked"))
+        self.assertIsNone(self.store.get_workflow("serial-demo")["notificationRecipient"])
         self.assertEqual(new_gate["notificationContextId"], first)
         self.store.claim_policy_wait("serial-demo", new_gate["gateId"], "retry", notification_context_id=second)
         self.store.prepare_wait_execution("serial-demo", new_gate["gateId"])
         self.store.attach_node_job("serial-demo", "a", {"job_id": "job-a", "thread_id": "thread-a", "status": "running"})
-        self.assertEqual(self.sync(result("success"))["notificationContextId"], second)
+        final = result("success")
+        final["notificationRecipient"] = None
+        self.assertEqual(self.sync(final)["notificationContextId"], second)
+        self.assertIsNone(self.store.get_workflow("serial-demo")["notificationRecipient"])
 
     def test_success_uses_central_timer_and_never_dispatches_early(self):
         self.start()
@@ -208,11 +212,13 @@ class WaitTests(unittest.TestCase):
         self.assertIsNone(self.store.get_workflow("serial-demo")["termination"])
         cleanup = result()
         cleanup["reason"] = "收尾中的其他说明"
+        cleanup["notificationRecipient"] = None
         self.store.finish_wait_result("serial-demo", gate["gateId"], cleanup)
         self.store.finish_business_termination("serial-demo")
         state = self.store.get_workflow("serial-demo")
         self.assertEqual(state["status"], "failed")
         self.assertEqual(state["termination"]["reason"], "缺少产品确认")
+        self.assertEqual(state["notificationRecipient"]["displayName"], "李四")
 
     def test_receipt_does_not_extend_and_stop_is_not_business_termination(self):
         self.start()

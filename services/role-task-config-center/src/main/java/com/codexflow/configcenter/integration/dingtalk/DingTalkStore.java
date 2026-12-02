@@ -81,12 +81,13 @@ class DingTalkStore {
         binding.initiatorUserId = message.senderUserId();
         binding.sessionWebhook = message.sessionWebhook();
         taskBindings.acquireForRestart(request.path("taskDefinitionId").asText(), workflowId);
-        enqueueStartReply(
+        enqueueReplyPayload(
             "jira-start:" + message.messageId(),
             workflowId,
             message,
-            "已领取 Jira 工单并启动任务。"
-                + DingTalkExecutionNotice.jiraStart(request.path("jiraIssue"), true));
+            DingTalkExecutionNotice.jiraStartCard(
+                workflowId, request.path("spec"), request.path("jiraIssue")),
+            true);
       } else
         enqueueReply(
             "jira-end:" + message.messageId(),
@@ -254,16 +255,21 @@ class DingTalkStore {
   @Transactional
   public void enqueueReply(
       String dedupKey, String workflowId, DingTalkModels.Message message, String text) {
-    enqueueReply(dedupKey, workflowId, message, text, false);
+    enqueueReplyPayload(
+        dedupKey,
+        workflowId,
+        message,
+        (workflowId == null ? "" : "工作流编号：" + workflowId + "\n") + text,
+        false);
   }
 
   @Transactional
   public void enqueueStartReply(
       String dedupKey, String workflowId, DingTalkModels.Message message, String text) {
-    enqueueReply(dedupKey, workflowId, message, text, true);
+    enqueueReplyPayload(dedupKey, workflowId, message, "工作流编号：" + workflowId + "\n" + text, true);
   }
 
-  private void enqueueReply(
+  private void enqueueReplyPayload(
       String dedupKey,
       String workflowId,
       DingTalkModels.Message message,
@@ -272,7 +278,7 @@ class DingTalkStore {
     var payload =
         objectMapper
             .createObjectNode()
-            .put("text", (workflowId == null ? "" : "工作流编号：" + workflowId + "\n") + text)
+            .put("text", text)
             .put("atUserId", message.senderUserId())
             .put("sessionWebhook", message.sessionWebhook());
     if (monitor) addMonitorButton(payload, workflowId);
@@ -768,13 +774,13 @@ class DingTalkStore {
     // Some session replies do not return msgId. Only match exact content of an actually sent reply.
     if (!hasTextValue(message.quotedText())) return Optional.empty();
     String quotedText = normalizeQuote(message.quotedText());
-    var header =
+    var workflowLine =
         java.util.regex.Pattern.compile(
-                "^工作流编号[：:]\\s*([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})(?:\\n|$)")
+                "(?m)^工作流编号[：:]\\s*([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})(?:\\n|$)")
             .matcher(quotedText);
     var matches = new ArrayList<DingTalkOutboxEntity>();
-    if (header.find()) {
-      String workflowId = header.group(1).toLowerCase(java.util.Locale.ROOT);
+    if (workflowLine.find()) {
+      String workflowId = workflowLine.group(1).toLowerCase(java.util.Locale.ROOT);
       for (int page = 0; ; page++) {
         var candidates =
             outbox.findDeliveredForQuote(

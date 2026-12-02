@@ -1,13 +1,12 @@
 package com.codexflow.configcenter.integration.dingtalk;
 
-import com.codexflow.configcenter.client.GatewayClient;
 import com.codexflow.configcenter.domain.ConflictFailure;
 import com.codexflow.configcenter.domain.DingTalkTaskBindingDirectory;
+import com.codexflow.configcenter.domain.PreparedRun;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.ObjectMapper;
 
 /** 为网页和定时运行建立钉钉绑定，并发送第一条主动进度消息。 */
 @Service
@@ -19,23 +18,14 @@ public class DingTalkProactiveNotificationService {
   private final DingTalkSettingsStore settings;
   private final DingTalkTaskBindingDirectory taskBindings;
   private final DingTalkStore store;
-  private final GatewayClient gateway;
-  private final DingTalkProgressCard progressCard;
-  private final ObjectMapper objectMapper;
 
   DingTalkProactiveNotificationService(
       DingTalkSettingsStore settings,
       DingTalkTaskBindingDirectory taskBindings,
-      DingTalkStore store,
-      GatewayClient gateway,
-      DingTalkProgressCard progressCard,
-      ObjectMapper objectMapper) {
+      DingTalkStore store) {
     this.settings = settings;
     this.taskBindings = taskBindings;
     this.store = store;
-    this.gateway = gateway;
-    this.progressCard = progressCard;
-    this.objectMapper = objectMapper;
   }
 
   /** 在创建运行记录前校验机器人和任务通知对象，避免产生无效运行。 */
@@ -51,19 +41,23 @@ public class DingTalkProactiveNotificationService {
   }
 
   /** 网关接受工作流后激活绑定并尽力生成第一条进度消息。 */
-  public void submitted(String workflowId, String notice, JsonNode jiraIssue) {
+  public void submitted(PreparedRun run, String notice) {
+    String workflowId = run.workflowId();
     try {
       store.markSubmitted(workflowId);
-      JsonNode snapshot = gateway.get("/workflows/" + workflowId);
       DingTalkModels.Binding binding = store.binding(workflowId).orElseThrow();
+      JsonNode spec = run.payload();
+      JsonNode issue = spec.path("jiraReservation");
+      boolean scheduled = "schedule".equals(binding.triggerSource());
       String text =
-          "工作流编号："
-              + workflowId
-              + "\n"
-              + DingTalkExecutionNotice.safe(snapshot.path("name").asText() + "：" + notice)
-              + DingTalkExecutionNotice.jiraStart(
-                  jiraIssue, "schedule".equals(binding.triggerSource()));
-      if ("schedule".equals(binding.triggerSource())) {
+          scheduled && !issue.path("issueKey").asText("").isBlank()
+              ? DingTalkExecutionNotice.jiraStartCard(workflowId, spec, issue)
+              : "工作流编号："
+                  + workflowId
+                  + "\n"
+                  + DingTalkExecutionNotice.safe(spec.path("name").asText() + "：" + notice)
+                  + DingTalkExecutionNotice.jiraStartText(issue);
+      if (scheduled) {
         store.enqueueScheduledStart(workflowId, text);
         return;
       }

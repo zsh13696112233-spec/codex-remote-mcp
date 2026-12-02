@@ -2,9 +2,11 @@ import json
 import tempfile
 import unittest
 import uuid
+from unittest.mock import patch
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
+from agent_registry import AgentRegistry
 from workflow_store import WorkflowStore, utc_now
 from jira_pool import request_collection, collection, reserve, bind, cancel, record_rework, rework_history, board
 
@@ -14,6 +16,8 @@ class PoolTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.store = WorkflowStore(Path(self.tmp.name) / 'test.db')
+        with patch('agent_registry.setting', return_value={}):
+            AgentRegistry(self.store)
         self.task = str(uuid.uuid4())
         self.group = str(uuid.uuid4())
         from tests.test_jira_accounts import seed_account
@@ -49,6 +53,60 @@ class PoolTests(unittest.TestCase):
         for kwargs in ({'page': 0}, {'page': 1, 'before': 2}, {'collection_page': -1}, {'collection_limit': 101}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 board(self.store, **kwargs)
+
+    def test_project_executor_counts_follow_matching_source_groups_across_pages(self):
+        other_group, other_sop = str(uuid.uuid4()), str(uuid.uuid4())
+        self.batch(['TEST-1', 'TEST-2'])
+        self.batch(['TEST-1'])
+        other = self.batch(['TEST-1', 'DEMO-1'])
+        with self.store._connect() as db:
+            db.executemany('INSERT INTO agent_groups(id,name) VALUES(?,?)',
+                           [(self.group, 'A组'), (other_group, 'B组')])
+            db.execute("UPDATE jira_collections SET group_id=?,sop_id=?,name='另一任务' WHERE request_id=?",
+                       (other_group, other_sop, other))
+            for port, (role, debug, deleted) in enumerate([
+                ('executor', 0, None), ('executor', 1, None), ('executor', 0, '2026-01-01'),
+                ('supervisor', 0, None),
+            ], start=8000):
+                db.execute("""INSERT INTO registered_agents(id,group_id,ip,port,config,debug_mode,deleted_at)
+                    VALUES(?,?,'127.0.0.1',?,?,?,?)""", (str(uuid.uuid4()), self.group, port,
+                    json.dumps({'capabilities': [role], 'enabled': False}), debug, deleted))
+
+        a = {'groupId': self.group, 'groupName': 'A组', 'normal': 1, 'debug': 1}
+        b = {'groupId': other_group, 'groupName': 'B组', 'normal': 0, 'debug': 0}
+        projects = board(self.store, page=1, limit=1)['projects']
+        self.assertEqual([(p['project'], p['pending'], p['executorGroups']) for p in projects],
+                         [('DEMO', 1, [b]), ('TEST', 2, [a, b])])
+        for filters, expected in [({'group_id': self.group}, a), ({'sop_id': other_sop}, b),
+                                  ({'task': '另一任务'}, b), ({'project': 'TEST-2'}, a)]:
+            with self.subTest(filters=filters):
+                result = board(self.store, **filters)
+                self.assertTrue(result['projects'])
+                for project in result['projects']:
+                    self.assertEqual(project['executorGroups'], [expected])
+
+    def test_collection_indexes_upgrade_preserves_scoped_pages_with_tied_times(self):
+        other_group, sop, other_sop = (str(uuid.uuid4()) for _ in range(3))
+        requests = [self.batch([]) for _ in range(4)]
+        with self.store._connect() as db:
+            db.execute('DROP INDEX idx_jira_collection_page')
+            db.execute('DROP INDEX idx_jira_poll_ready_finished')
+            db.executemany('UPDATE jira_collections SET created_at=?,group_id=?,sop_id=? WHERE request_id=?',
+                           [('2026-01-01', group, scope, request) for group, scope, request in
+                            zip((self.group, self.group, other_group, self.group),
+                                (sop, sop, sop, other_sop), requests)])
+        reopened = WorkflowStore(self.store.path)
+        with reopened._connect() as db:
+            indexes = {row['name'] for row in db.execute('PRAGMA index_list(jira_collections)')}
+            self.assertTrue({'idx_jira_collection_page', 'idx_jira_poll_ready_finished'} <= indexes)
+        for group, scope, expected in [
+            ('', '', requests), (self.group, '', [requests[0], requests[1], requests[3]]),
+            ('', sop, requests[:3]), (self.group, sop, requests[:2]),
+        ]:
+            with self.subTest(group=group, scope=scope):
+                result = board(reopened, group_id=group, sop_id=scope, collection_page=2, collection_limit=1)
+                self.assertEqual(result['collectionPagination']['total'], len(expected))
+                self.assertEqual([r['requestId'] for r in result['collections']], [sorted(expected, reverse=True)[1]])
 
     def test_reservation_orders_priorities_then_insertion_order(self):
         priorities = [None, 'High', 'P4', 'P2', 'P0', 'P3', 'P1', 'P0', ' p1 ', '']
@@ -422,6 +480,24 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(board(self.store,task='不存在')['items'],[])
         self.assertEqual(board(self.store,task='不存在')['projects'],[])
 
+    def test_board_searches_issue_number_and_title_before_pagination(self):
+        self.batch(['GAME-42', 'GAME-420', 'WEB-42'])
+        with self.store._connect() as db:
+            db.execute("UPDATE jira_pool_items SET title='Login_页面 100% 加载失败' WHERE issue_key='GAME-42'")
+        for number, expected in [(' game ', {'GAME-42', 'GAME-420'}), ('gAmE-42', {'GAME-42'}),
+                                 ('42', {'GAME-42', 'WEB-42'}), ('4', set())]:
+            with self.subTest(number=number):
+                result = board(self.store, project=number, page=1)
+                self.assertEqual({r['issue_key'] for r in result['items']}, expected)
+                self.assertEqual(result['total'], len(expected))
+        for keyword in ('login_', '加载', '100%', '%', '_'):
+            with self.subTest(keyword=keyword):
+                result = board(self.store, project='42', task=keyword, page=2, limit=1)
+                self.assertEqual([r['issue_key'] for r in result['items']], ['GAME-42'])
+                self.assertEqual((result['total'], result['page']), (1, 1))
+                self.assertEqual([p['project'] for p in result['projects']], ['GAME'])
+        self.assertEqual(board(self.store, group_id=str(uuid.uuid4()), task='加载')['items'], [])
+
     def bind_run(self, request, name, status='running'):
         reservation = reserve(self.store, request, str(uuid.uuid4()))
         self.workflow(name)
@@ -553,10 +629,6 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(board(self.store)['items'][0]['retryCount'], 3)
 
     def test_ledger_retry_count_matches_pool_across_groups(self):
-        from unittest.mock import patch
-        from agent_registry import AgentRegistry
-        with patch('agent_registry.setting', return_value={}):
-            AgentRegistry(self.store)
         self.batch(['TEST-1'])
         groups = [self.group, str(uuid.uuid4())]
         for name, group in zip(['first', 'retry'], groups):
@@ -762,6 +834,10 @@ class PoolTests(unittest.TestCase):
         from jira_pool import prepare_run
         from jira_http import JiraClient
         request = self.batch(['TEST-1'])
+        people = {'developers': ['张三'], 'developerStatus': 'resolved', 'assignee': '王五',
+                  'assigneeStatus': 'resolved', 'collectedAt': utc_now()}
+        with self.store._connect() as db:
+            db.execute('UPDATE jira_pool_items SET people_json=? WHERE request_id=?', (json.dumps(people), request))
         binding = reserve(self.store, request, str(uuid.uuid4()))
         self.workflow('central')
         spec = {'workflowId':'central','taskDefinitionId':self.task,'groupId':self.group,
@@ -783,6 +859,12 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(context['state'],'claimed')
         self.assertEqual(context['account'],'bot')
         self.assertEqual(context['issueKey'],'TEST-1')
+        with self.store._connect() as db:
+            context, recipient = db.execute(
+                "SELECT jira_context_json, notification_recipient_json FROM workflows WHERE workflow_id='central'"
+            ).fetchone()
+        self.assertEqual(json.loads(context)['developerName'], '张三')
+        self.assertIsNone(recipient)
 
 
 if __name__ == '__main__':

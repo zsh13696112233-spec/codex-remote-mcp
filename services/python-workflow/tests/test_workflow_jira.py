@@ -21,7 +21,7 @@ from workflow_store import WorkflowStore
 def outcome(key="TEST-1", status="completed", reference=""):
     return {"summary": "本步骤结束", "outcome": "success", "reason": "", "document": None,
         "jiraComment": {"status": "not_applicable", "issueKey": key, "reference": "", "detail": "无需评论"},
-        "jiraDeveloper": {"status": "not_applicable", "accountType": "", "accountId": "", "displayName": "", "detail": ""},
+        "notificationRecipient": None,
         "jiraDelivery": {"status": status, "reference": reference, "summary": "已核对结果"}}
 
 
@@ -269,6 +269,11 @@ class JiraRuntimeTests(unittest.IsolatedAsyncioTestCase):
         pending.append({"taskDefinitionId": "other-group-task"})
         self.assertEqual(json.loads((await jira_capacity(request)).body)["capacity"], 1)
         pending.append({"taskDefinitionId": "task"})
+        self.assertEqual(json.loads((await jira_capacity(request)).body)["capacity"], 0)
+
+        request.json.return_value["debugExecutorId"] = "e"
+        self.assertEqual(json.loads((await jira_capacity(request)).body)["capacity"], 1)
+        pending.append({"taskDefinitionId": "task", "debugExecutorId": "e"})
         self.assertEqual(json.loads((await jira_capacity(request)).body)["capacity"], 0)
 
     async def test_executor_parses_extended_schema_and_returns_delivery(self):

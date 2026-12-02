@@ -335,29 +335,48 @@ final class DingTalkExecutionNotice {
     return result;
   }
 
-  /** 启动通知只展示冻结的工单编号和标题，不转发预约中的服务地址或账号。 */
-  static String jiraStart(JsonNode issue, boolean markdown) {
-    String key = issue.path("issueKey").asText();
+  /** Jira 启动卡片使用冻结的任务与工单信息，编号独占末行以支持引用回复。 */
+  static String jiraStartCard(String workflowId, JsonNode spec, JsonNode issue) {
+    String key = issue.path("issueKey").asText("");
+    if (key.isBlank()) return "工作流编号：" + workflowId + "\n已领取 Jira 工单并启动任务。";
+    return "**Jira："
+        + startField(key)
+        + " · 已领取并启动**"
+        + startTitle(issue, true)
+        + "\n任务："
+        + startValue(spec.path("name").asText(""), true)
+        + "\nSOP："
+        + startValue(spec.path("sopName").asText(""), true)
+        + startPeople(issue.path("people"), true)
+        + "\n工作流编号："
+        + workflowId;
+  }
+
+  static String jiraStartText(JsonNode issue) {
+    String key = issue.path("issueKey").asText("");
     if (key.isBlank()) return "";
-    String title = safe(issue.path("title").asText()).replaceAll("[\\p{Cntrl}\\s]+", " ").strip();
-    int length = title.codePointCount(0, title.length());
-    if (length > 200) title = title.substring(0, title.offsetByCodePoints(0, 200)) + "…（标题已截断）";
-    return "\nJira："
-        + key
-        + (title.isBlank() ? "" : "\n工单标题：" + (markdown ? startField(title) : title))
-        + (issue.path("people").isObject() ? startPeople(issue.path("people"), markdown) : "");
+    return "\nJira：" + key + startTitle(issue, false) + startPeople(issue.path("people"), false);
+  }
+
+  private static String startTitle(JsonNode issue, boolean markdown) {
+    String title = safe(issue.path("title").asText("")).replaceAll("[\\p{Cntrl}\\s]+", " ").strip();
+    if (title.isBlank()) return "";
+    if (title.codePointCount(0, title.length()) > 200)
+      title = title.substring(0, title.offsetByCodePoints(0, 200)) + "…（标题已截断）";
+    return "\n工单标题：" + (markdown ? startField(title) : title);
   }
 
   private static String startPeople(JsonNode people, boolean markdown) {
+    if (!people.isObject()) return "";
     var names = new java.util.ArrayList<String>();
     for (var name : people.path("developers")) if (name.isTextual()) names.add(name.asText());
     return "\n开发人："
-        + personText(String.join("、", names), markdown)
-        + "\n负责人："
-        + personText(people.path("assignee").asText(), markdown);
+        + startValue(String.join("、", names), markdown)
+        + (markdown ? "\n经办人：" : "\n负责人：")
+        + startValue(people.path("assignee").asText(""), markdown);
   }
 
-  private static String personText(String value, boolean markdown) {
+  private static String startValue(String value, boolean markdown) {
     String text = safe(value).replaceAll("[\\p{Cntrl}\\s]+", " ").strip();
     if (text.isBlank()) return "未获取";
     if (text.codePointCount(0, text.length()) > 200)

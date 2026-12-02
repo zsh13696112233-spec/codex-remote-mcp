@@ -32,6 +32,7 @@ public class JiraRunController {
       @RequestParam(defaultValue = "") String sopId,
       @RequestParam(defaultValue = "") String category,
       @RequestParam(defaultValue = "") String developer,
+      @RequestParam(defaultValue = "false") boolean bySop,
       @RequestParam(required = false) Long before,
       @RequestParam(required = false) Integer page,
       @RequestParam(defaultValue = "10") int pageSize,
@@ -46,7 +47,19 @@ public class JiraRunController {
         before,
         request.getRequestURI().endsWith("/items"),
         sopId,
-        new JiraPagination(page, pageSize));
+        new JiraPagination(page, pageSize),
+        bySop);
+  }
+
+  @GetMapping("/api/jira-collections")
+  public JsonNode collections(
+      @RequestParam(defaultValue = "") String groupId,
+      @RequestParam(defaultValue = "") String sopId,
+      @RequestParam(defaultValue = "poll") String kind,
+      @RequestParam(defaultValue = "1") int page,
+      @RequestParam(defaultValue = "10") int pageSize) {
+    if (!groupId.isEmpty()) java.util.UUID.fromString(groupId);
+    return pool.collections(groupId, sopId, kind, new JiraPagination(page, pageSize));
   }
 
   @GetMapping("/api/jira-pool")
@@ -60,7 +73,8 @@ public class JiraRunController {
       @RequestParam(required = false) Integer page,
       @RequestParam(defaultValue = "10") int pageSize,
       @RequestParam(required = false) Integer collectionPage,
-      @RequestParam(defaultValue = "10") int collectionPageSize) {
+      @RequestParam(defaultValue = "10") int collectionPageSize,
+      @RequestParam(defaultValue = "false") boolean autoSelectSop) {
     if (!groupId.isEmpty()) java.util.UUID.fromString(groupId);
     if (before != null && before < 1) throw new IllegalArgumentException("分页参数无效。");
     return pool.board(
@@ -71,7 +85,8 @@ public class JiraRunController {
         state,
         sopId,
         new JiraPagination(page, pageSize),
-        new JiraPagination(collectionPage, collectionPageSize));
+        new JiraPagination(collectionPage, collectionPageSize),
+        autoSelectSop);
   }
 
   @GetMapping("/api/jira-runs/{workflowId}")
@@ -86,6 +101,6 @@ public class JiraRunController {
       @RequestParam(defaultValue = "") String sopId,
       @RequestParam(required = false) Integer page,
       @RequestParam(defaultValue = "10") int pageSize) {
-    return service.jiraRuns(groupId, before, sopId, new JiraPagination(page, pageSize));
+    return pool.history(groupId, before, sopId, new JiraPagination(page, pageSize));
   }
 }

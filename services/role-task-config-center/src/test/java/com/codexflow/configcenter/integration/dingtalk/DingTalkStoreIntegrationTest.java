@@ -72,7 +72,15 @@ class DingTalkStoreIntegrationTest extends com.codexflow.configcenter.GroupedFix
             .put("title", "修复订单列表筛选异常")
             .put("server", "http://jira.internal")
             .put("accountId", "private-account");
-    String workflow = jiraRequests.prepare(requestId, binding).prepared().workflowId();
+    binding.putObject("people").put("assignee", "经办甲").putArray("developers").add("开发乙");
+    var prepared = jiraRequests.prepare(requestId, binding).prepared();
+    String workflow = prepared.workflowId();
+    String sopName = prepared.payload().path("sopName").asText();
+    assertThat(sopName).startsWith("钉钉SOP-");
+    jdbc.update(
+        "UPDATE codex_sop_sops SET name=? WHERE id=?",
+        "改名-" + workflow,
+        prepared.payload().path("sopId").asText());
     binding.put("title", "另一个标题");
     jiraRequests.dispatched(requestId, false);
     store.finishJiraRequests(client);
@@ -84,10 +92,38 @@ class DingTalkStoreIntegrationTest extends com.codexflow.configcenter.GroupedFix
     assertThat(rows).hasSize(1);
     var payload = objectMapper.readTree(rows.get(0).get("payload_json").toString());
     assertThat(payload.path("text").asText())
-        .contains("工作流编号：" + workflow, "Jira：TEST-1", "工单标题：修复订单列表筛选异常")
+        .isEqualTo(
+            "**Jira：TEST-1 · 已领取并启动**\n\n工单标题：修复订单列表筛选异常\n\n任务："
+                + lastTaskName
+                + "\n\nSOP："
+                + sopName
+                + "\n\n开发人：开发乙\n\n经办人：经办甲\n\n工作流编号："
+                + workflow)
         .doesNotContain("另一个标题", "jira.internal", "private-account");
     assertThat(payload.path("monitorUrl").asText()).endsWith("workflowId=" + workflow);
     assertThat(store.binding(workflow).orElseThrow().triggerSource()).isEqualTo("dingtalk");
+    // 引用旧启动卡片时，客户端可能只给正文，没有平台消息编号。
+    for (int i = 0; i < 205; i++)
+      store.enqueueReply("jira-history-" + workflow + i, workflow, start, "后续消息" + i);
+    jdbc.update("UPDATE codex_sop_dingtalk_outbox SET status='sent' WHERE workflow_id=?", workflow);
+    var quote =
+        new DingTalkModels.Message(
+            "quote-" + workflow,
+            start.conversationId(),
+            "2",
+            start.senderUserId(),
+            "现在进展如何",
+            true,
+            false,
+            null,
+            null,
+            List.of(),
+            null,
+            payload.path("text").asText());
+    assertThat(store.conversation(client, quote))
+        .get()
+        .extracting(DingTalkModels.Binding::workflowId)
+        .isEqualTo(workflow);
     store.recordStepFailure(workflow, 1, "步骤执行失败。");
     store.recordProcess(workflow, null, 2, "因阻断结束。", true, true);
     store.recordProcess(workflow, null, 2, "因阻断结束。", true, true);

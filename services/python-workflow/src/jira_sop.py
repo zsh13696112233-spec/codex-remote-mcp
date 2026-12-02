@@ -29,6 +29,11 @@ def initialize(db):
         if column not in columns:
             db.execute(f'ALTER TABLE jira_collections ADD COLUMN {column} TEXT')
     db.execute('CREATE INDEX IF NOT EXISTS idx_jira_collection_sop ON jira_collections(sop_id,group_id)')
+    # 分发中心按稳定时间顺序翻页，索引同时覆盖分组和 SOP 筛选。
+    db.execute('''CREATE INDEX IF NOT EXISTS idx_jira_collection_page
+        ON jira_collections(created_at,request_id,group_id,sop_id)''')
+    db.execute("""CREATE INDEX IF NOT EXISTS idx_jira_poll_ready_finished
+        ON jira_collections(task_id,group_id,sop_id,finished_at) WHERE source='poll' AND state='ready'""")
 
 
 def register(db, workflow_id, value):
@@ -48,25 +53,40 @@ def context(db, workflow_id):
     return dict(row) if row else {'sopId': None, 'sopName': None}
 
 
-def options(db, group=''):
-    rows = db.execute('''SELECT sop_id,sop_name,finished_at AS observed FROM jira_collections WHERE sop_id IS NOT NULL AND (?='' OR group_id=?)
-        UNION ALL SELECT s.sop_id,s.sop_name,w.finished_at AS observed FROM workflow_sop_context s JOIN workflow_allocations a USING(workflow_id) JOIN workflows w USING(workflow_id)
-        WHERE (?='' OR a.group_id=?) ORDER BY observed''', (group, group, group, group))
-    values = {}
-    for row in rows:
-        values[row['sop_id']] = {'sopId': row['sop_id'], 'sopName': row['sop_name']}
-    return sorted(values.values(), key=lambda value: (value['sopName'], value['sopId']))
-
-
-def current_sources(db, server, issue, group=''):
-    return [dict(r) for r in db.execute('''SELECT c.task_id AS taskId,c.name,c.group_id AS groupId,c.sop_id AS sopId,c.sop_name AS sopName,
-        c.finished_at AS checkedAt,
-        (SELECT state FROM jira_collections x WHERE x.task_id=c.task_id AND x.group_id=c.group_id AND x.config_json=c.config_json AND x.sop_id IS c.sop_id AND x.source='poll'
-          ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1) AS collectionState
-        FROM jira_pool_items p JOIN jira_collections c USING(request_id)
-        JOIN jira_polling_scopes s ON s.task_id=c.task_id AND s.group_id=c.group_id AND s.config_json=c.config_json AND s.sop_id IS c.sop_id
-        WHERE p.server_key=? AND p.issue_key=? AND (?='' OR c.group_id=?) AND c.source='poll'
-        AND c.request_id=(SELECT x.request_id FROM jira_collections x WHERE x.task_id=s.task_id AND x.group_id=s.group_id
-            AND x.config_json=s.config_json AND x.sop_id IS s.sop_id AND x.source='poll' AND x.state='ready'
-            ORDER BY x.finished_at DESC,x.rowid DESC LIMIT 1)
-        ORDER BY c.name''', (server, issue, group, group))]
+def current_sources_for_page(db, rows, group):
+    """在当前页涉及的采集范围内，分别读取最近成功批次和最新一次采集状态。"""
+    if not rows:
+        return {}
+    placeholders = ','.join('(?,?)' for _ in rows)
+    keys = [value for row in rows for value in (row['server_key'], row['issue_key'])]
+    matches = db.execute(f"""
+        WITH page(server_key,issue_key) AS (VALUES {placeholders}),
+        page_scopes AS (
+            SELECT DISTINCT s.task_id,s.group_id,s.sop_id,s.config_json FROM page
+            CROSS JOIN jira_pool_items p USING(server_key,issue_key)
+            JOIN jira_collections c USING(request_id)
+            JOIN jira_polling_scopes s ON s.task_id=c.task_id AND s.group_id=c.group_id
+                AND s.sop_id IS c.sop_id AND s.config_json=c.config_json
+            WHERE c.source='poll' AND c.state='ready' AND (?='' OR s.group_id=?)),
+        batches AS (
+            SELECT DISTINCT
+                (SELECT x.request_id FROM jira_collections x WHERE x.task_id=s.task_id
+                    AND x.group_id=s.group_id AND x.sop_id IS s.sop_id AND x.config_json=s.config_json
+                    AND x.source='poll' AND x.state='ready'
+                    ORDER BY x.finished_at DESC,x.rowid DESC LIMIT 1) AS request_id,
+                (SELECT x.state FROM jira_collections x WHERE x.task_id=s.task_id
+                    AND x.group_id=s.group_id AND x.sop_id IS s.sop_id AND x.config_json=s.config_json
+                    AND x.source='poll' ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1) AS collectionState
+            FROM page_scopes s)
+        SELECT p.server_key,p.issue_key,c.task_id AS taskId,c.name,c.group_id AS groupId,
+            c.sop_id AS sopId,c.sop_name AS sopName,c.finished_at AS checkedAt,b.collectionState
+        FROM batches b CROSS JOIN jira_collections c USING(request_id)
+        JOIN jira_pool_items p USING(request_id)
+        WHERE (p.server_key,p.issue_key) IN (SELECT server_key,issue_key FROM page)
+        ORDER BY c.name,c.task_id""", (*keys, group, group))
+    sources = {}
+    for match in matches:
+        source = dict(match)
+        key = (source.pop('server_key'), source.pop('issue_key'))
+        sources.setdefault(key, []).append(source)
+    return sources

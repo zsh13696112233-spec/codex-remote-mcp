@@ -163,7 +163,7 @@ public class JiraEmptyReminderService {
   private JsonNode[] validateTargets(JsonNode config) {
     var current = settings.current();
     if (!current.enabled() || targets.template().isBlank())
-      throw new IllegalArgumentException("请先启用钉钉机器人并配置开发人通知卡片模板。");
+      throw new IllegalArgumentException("请先启用钉钉机器人并配置结束通知卡片模板。");
     JsonNode group = targets.target(config.path("groupId").asText(), "GROUP");
     JsonNode person = targets.target(config.path("personId").asText(), "PERSON");
     if (!current.clientId().equals(group.path("clientId").asText())

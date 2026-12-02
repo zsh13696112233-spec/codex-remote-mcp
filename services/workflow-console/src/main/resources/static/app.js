@@ -494,7 +494,9 @@ function formatBytes(value) {
 function renderSteps(nodes, initializing = false) {
   const list = $("#steps");
   nodes.forEach((node, index) => {
-    const signature = JSON.stringify([node.resultRevision == null ? node : [node.id, node.resultRevision],
+    const chatEnabled = Boolean(node.canContinueChat);
+    const taskEnded = TERMINAL.has(state.snapshot?.status);
+    const signature = JSON.stringify([taskEnded, chatEnabled, node.resultRevision == null ? node : [node.id, node.resultRevision],
       initializing ? initializationMessage(state.snapshot) : null,
       state.snapshot?.pendingAdvance?.completedNodeId === node.id ? state.snapshot.pendingAdvance : null]);
     const cached = state.stepRows.get(node.id);
@@ -526,6 +528,16 @@ function renderSteps(nodes, initializing = false) {
       duration.dataset.elapsedStart = node.startedAt;
       if (node.finishedAt) duration.dataset.elapsedEnd = node.finishedAt;
     }
+    const chat = make(chatEnabled ? "a" : "button", "step-chat-link", "继续沟通");
+    chat.ariaLabel = `第 ${index + 1} 步 · 继续沟通`;
+    if (chatEnabled) {
+      const query = new URLSearchParams({workflowId: state.workflowId, step: String(index + 1)});
+      chat.href = `step-chat.html?${query}`;
+    } else {
+      chat.disabled = true;
+      chat.title = taskEnded ? "缺少原会话记录，或原执行尚未确认停止" : "任务结束后可用";
+    }
+    head.append(chat);
     card.append(head, details);
 
     if (Array.isArray(node.documents) && node.documents.length) {

@@ -95,13 +95,14 @@ class WorkflowRunServiceTest {
 
   @Test
   void webAndSchedulePersistTheirOwnSourceWithoutNotifications() {
-    when(launches.reserveLatest("task", "web")).thenThrow(new ConflictFailure("reserved-web"));
-    when(launches.reserveLatest("task", "schedule"))
+    when(launches.reserveLatest("task", "web", null, "debug-1"))
+        .thenThrow(new ConflictFailure("reserved-web"));
+    when(launches.reserveLatest("task", "schedule", null, null))
         .thenThrow(new ConflictFailure("reserved-schedule"));
-    assertThatThrownBy(() -> service.runLatest("task")).hasMessage("reserved-web");
+    assertThatThrownBy(() -> service.runLatest("task", "debug-1")).hasMessage("reserved-web");
     assertThatThrownBy(() -> service.runScheduled("task")).hasMessage("reserved-schedule");
-    verify(launches).reserveLatest("task", "web");
-    verify(launches).reserveLatest("task", "schedule");
+    verify(launches).reserveLatest("task", "web", null, "debug-1");
+    verify(launches).reserveLatest("task", "schedule", null, null);
   }
 
   @Test

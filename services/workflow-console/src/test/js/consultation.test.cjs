@@ -305,3 +305,42 @@ test('switch during older history request ignores old page and keeps current cur
   assert.equal(vm.runInContext('state.cursor',context),20);
   assert.equal(vm.runInContext('state.historyEvents.size',context),0);
 });
+
+test('each step opens its own conversation once the task ends, even without documents', () => {
+  const context = app();
+  const elements = [];
+  function element() {
+    const value = {dataset:{}, children:[],
+      append(...items) { this.children.push(...items); },
+      insertBefore(item, before) {
+        item.parentNode = this;
+        this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, item);
+      },
+      remove() {
+        this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+        this.parentNode = null;
+      }};
+    elements.push(value);
+    return value;
+  }
+  const list = element();
+  context.document.querySelector = () => list;
+  context.document.createElement = element;
+  vm.runInContext(`
+    state.workflowId='test';
+    state.snapshot={status:'running'};
+    const nodes = ['a','b','c'].map(id => ({id, status:'completed', resultRevision:1}));
+    renderSteps(nodes);
+  `, context);
+  const links = () => elements.filter(el => el.className === 'step-chat-link');
+  assert.equal(links().length, 3);
+  assert.ok(links().every(el => el.disabled));
+  vm.runInContext(`
+    state.snapshot.status='completed';
+    nodes[0].canContinueChat = nodes[1].canContinueChat = true;
+    renderSteps(nodes);
+  `, context);
+  assert.deepEqual(links().slice(-3).map(el => el.href), [
+    'step-chat.html?workflowId=test&step=1', 'step-chat.html?workflowId=test&step=2', undefined,
+  ]);
+});

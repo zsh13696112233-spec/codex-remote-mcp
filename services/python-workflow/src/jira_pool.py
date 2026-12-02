@@ -1,6 +1,9 @@
 """运行创建前的 Jira 采集、待办及预约。凭据仅由中央账号管理读取。"""
 import asyncio
 import json
+import logging
+import sqlite3
+from collections import defaultdict
 import uuid
 
 from workflow_jira import ISSUE_KEY, server_key, normalize_config
@@ -30,6 +33,12 @@ def initialize(db):
     ''')
 
     db.execute('BEGIN IMMEDIATE')
+    if 'poll_batch_id' not in {r[1] for r in db.execute('PRAGMA table_info(jira_collections)')}:
+        db.execute('ALTER TABLE jira_collections ADD COLUMN poll_batch_id TEXT')
+    db.execute("""CREATE INDEX IF NOT EXISTS idx_jira_account_poll_batch ON jira_collections(poll_batch_id,request_id,group_id)
+                  WHERE poll_batch_id IS NOT NULL""")
+    db.execute("""CREATE INDEX IF NOT EXISTS idx_jira_poll_waiting ON jira_collections(created_at)
+                  WHERE source='poll' AND state='waiting'""")
     if 'people_json' not in {r[1] for r in db.execute('PRAGMA table_info(jira_pool_items)')}:
         db.execute('ALTER TABLE jira_pool_items ADD COLUMN people_json TEXT')
     if 'candidate_queued_at' not in {r[1] for r in db.execute('PRAGMA table_info(jira_pool_items)')}:
@@ -93,13 +102,25 @@ def sync_polling(store, body):
             if not target or (target[0], target[1], target[3]) != (row['group_id'], row['config_json'], row['sop_id']):
                 db.execute("UPDATE jira_collections SET state='cancelled',reason='任务已停用或查询配置已变化。' WHERE request_id=?", (row['request_id'],))
                 db.execute("UPDATE jira_pool_items SET state='cancelled' WHERE request_id=? AND state='pending'", (row['request_id'],))
+        by_account = defaultdict(list)
         for task, (group, config, name, sop_id, sop_name) in tasks.items():
-            last = db.execute("SELECT * FROM jira_collections WHERE task_id=? AND source='poll' AND state<>'cancelled' ORDER BY created_at DESC LIMIT 1", (task,)).fetchone()
-            if last and (last['state'] in ('waiting', 'collecting') or
-                    (datetime.now(timezone.utc) - datetime.fromisoformat(last['created_at'])).total_seconds() < 30):
+            by_account[group, json.loads(config)['connectionId']].append(task)
+        for task_ids in by_account.values():
+            latest = [db.execute("""SELECT state,created_at FROM jira_collections
+                WHERE task_id=? AND source='poll' AND state<>'cancelled'
+                ORDER BY created_at DESC LIMIT 1""", (task,)).fetchone() for task in task_ids]
+            if any(row and row['state'] in ('waiting', 'collecting') for row in latest):
                 continue
-            db.execute("INSERT INTO jira_collections(request_id,task_id,group_id,name,source,config_json,state,created_at,sop_id,sop_name) VALUES(?,?,?,?,'poll',?,'waiting',?,?,?)",
-                       (str(uuid.uuid4()), task, group, name, config, now, sop_id, sop_name))
+            if all(row and (datetime.now(timezone.utc) - datetime.fromisoformat(row['created_at'])).total_seconds() < 60
+                   for row in latest):
+                continue
+            batch = str(uuid.uuid4())
+            for index, task in enumerate(task_ids):
+                group, config, name, sop_id, sop_name = tasks[task]
+                db.execute("""INSERT INTO jira_collections(request_id,task_id,group_id,name,source,
+                    config_json,state,created_at,sop_id,sop_name,poll_batch_id)
+                    VALUES(?,?,?,?,'poll',?,'waiting',?,?,?,?)""",
+                    (batch if index == 0 else str(uuid.uuid4()), task, group, name, config, now, sop_id, sop_name, batch))
     return {'synchronized': len(tasks)}
 
 
@@ -287,7 +308,7 @@ def collect_sync(store, request_id):
     from workflow_store import utc_now
     from jira_accounts import usable
     from jira_http import JiraClient, JiraHttpError
-    from jira_runtime import excluding_query
+    from jira_account_poll import account_results, conflicting_sops
     with store._connect() as db:
         db.execute('BEGIN IMMEDIATE')
         row = db.execute("SELECT * FROM jira_collections WHERE request_id=? AND state='waiting'", (request_id,)).fetchone()
@@ -296,51 +317,139 @@ def collect_sync(store, request_id):
         if row['source'] != 'poll':
             materialize_dispatch(db, row)
             return
-        db.execute("UPDATE jira_collections SET state='collecting' WHERE request_id=?", (request_id,))
+        # 老库待采集记录无批次编号，仍可按原范围完成。
+        rows = db.execute("""SELECT * FROM jira_collections WHERE poll_batch_id=? AND state='waiting'""",
+                          (row['poll_batch_id'],)).fetchall() if row['poll_batch_id'] else [row]
+        ids = [(r['request_id'],) for r in rows]
+        db.executemany("UPDATE jira_collections SET state='collecting' WHERE request_id=?", ids)
     try:
         config = json.loads(row['config_json'])
         with store._connect() as db:
-            account = dict(usable(db, config.get('connectionId'), row['group_id']))
+            account = dict(usable(db, config['connectionId'], row['group_id']))
         client = JiraClient(account['server'], account['token'])
         if client.identity() != account['identity']:
             raise ValueError('Jira 实际账号与检测身份不一致。')
+        queries = {r['request_id']: json.loads(r['config_json'])['jql'] for r in rows}
+        results = account_results(client, queries.values())
         with store._connect() as db:
             db.execute('BEGIN IMMEDIATE')
             current = usable(db, account['id'], row['group_id'])
             if current['version'] != account['version']:
                 raise ValueError('采集期间账号发生变化，请重新触发。')
-            shared = db.execute("SELECT * FROM jira_collections WHERE source='poll' AND config_json=? AND state='ready' AND finished_at>=? AND account_id=? AND account_alias=? ORDER BY finished_at DESC LIMIT 1",
-                                (row['config_json'],row['created_at'],account['identity'],account['executor_alias'])).fetchone()
-            if shared:
-                if db.execute("UPDATE jira_collections SET state='ready',server_key=?,account_id=?,account_alias=?,count=?,finished_at=? WHERE request_id=? AND state='collecting'",
-                              (account['server'],account['identity'],account['executor_alias'],shared['count'],shared['finished_at'],request_id)).rowcount:
-                    shared_items = db.execute('SELECT * FROM jira_pool_items WHERE request_id=?', (shared['request_id'],)).fetchall()
-                    publish_poll(db, row, account['server'], {item['issue_key']: (item['title'], item['people_json'], item['details_json']) for item in shared_items})
-                return
-        try:
-            field = client.developer_field()
-        except JiraHttpError:
-            field = None  # 人员展示信息不可用不改变工单派发资格。
-        found = {}
-        while True:
-            page = client.search(excluding_query(config['jql'], list(found)), field)
-            if not page:
-                break
-            if any(key in found for key in page) or len(found) + len(page) > 1000:
-                raise ValueError('采集超过 1000 项或分页未前进，请缩小 SOP 查询范围。')
-            found.update(page)
+            active = [r for r in rows if db.execute(
+                "SELECT 1 FROM jira_collections WHERE request_id=? AND state='collecting'",
+                (r['request_id'],)).fetchone()]
+            conflicts = conflicting_sops(active, queries, results)
+            finished = utc_now()
+            for scope in active:
+                identifier = scope['request_id']
+                items = results[queries[identifier]]
+                found = {key: (title, json.dumps(people), json.dumps(details))
+                         for key, (title, people, details) in items.items() if key not in conflicts}
+                overlap = items.keys() & conflicts
+                reason = ''
+                if overlap:
+                    examples = [f"{key}（{'、'.join(conflicts[key])}）" for key in sorted(overlap)[:10]]
+                    reason = f"有 {len(overlap)} 张工单同时匹配多个 SOP，已暂缓派发：" + '；'.join(examples)
+                db.execute("""UPDATE jira_collections SET state='ready',server_key=?,account_id=?,account_alias=?,
+                    count=?,reason=?,finished_at=? WHERE request_id=?""",
+                    (account['server'], account['identity'], account['executor_alias'], len(found), reason, finished, identifier))
+                publish_poll(db, scope, account['server'], found)
+    except (ValueError, JiraHttpError, sqlite3.OperationalError) as error:
+        reason = str(error)
+        if isinstance(error, sqlite3.OperationalError):
+            logging.getLogger(__name__).exception('Jira 账号采集无法访问状态库')
+            reason = '采集未完成，访问状态库失败。'
         with store._connect() as db:
-            db.execute('BEGIN IMMEDIATE')
-            current = usable(db, account['id'], row['group_id'])
-            if current['version'] != account['version']:
-                raise ValueError('采集期间账号发生变化，请重新触发。')
-            if not db.execute("UPDATE jira_collections SET state='ready',server_key=?,account_id=?,account_alias=?,count=?,finished_at=? WHERE request_id=? AND state='collecting'",
-                              (account['server'],account['identity'],account['executor_alias'],len(found),utc_now(),request_id)).rowcount:
-                return
-            publish_poll(db, row, account['server'], {issue: (title, json.dumps(people), json.dumps(details)) for issue, (title, people, details) in found.items()})
-    except (ValueError, JiraHttpError) as error:
-        with store._connect() as db:
-            db.execute("UPDATE jira_collections SET state='failed',reason=?,finished_at=? WHERE request_id=? AND state='collecting'", (str(error),utc_now(),request_id))
+            db.executemany("""UPDATE jira_collections SET state='failed',reason=?,finished_at=?
+                WHERE request_id=? AND state='collecting'""", [(reason, utc_now(), r['request_id']) for r in rows])
+
+
+def poll_result(rows):
+    # 多个任务共用同一查询时，工单数量只计一次。
+    counts = {r['config_json']: r['count'] for r in rows if r['state'] == 'ready'}
+    states = {r['state'] for r in rows}
+    state = next(s for s in ('collecting', 'waiting', 'failed', 'ready', 'cancelled') if s in states)
+    reasons = dict.fromkeys(r['reason'] for r in rows if r['reason'])
+    return dict(state=state, count=sum(counts.values()), reason=' '.join(reasons),
+                finishedAt=max((r['finished_at'] for r in rows if r['finished_at']), default=None))
+
+
+def summarize_account_poll(db, record, sop_id, details):
+    rows = db.execute("""SELECT c.sop_id,c.sop_name,c.name,c.state,c.reason,c.finished_at,c.config_json,c.count,
+        a.name AS account_name FROM jira_collections c LEFT JOIN jira_accounts a
+        ON a.id=json_extract(c.config_json,'$.connectionId') AND a.group_id=c.group_id
+        WHERE c.poll_batch_id=? AND (?='' OR c.sop_id=?) ORDER BY c.name,c.request_id""",
+        (record['pollBatchId'], sop_id, sop_id)).fetchall()
+    record.update(name='、'.join(dict.fromkeys(r['sop_name'] or r['name'] for r in rows)),
+                  sopId=sop_id or None, sopName=rows[0]['sop_name'] if sop_id else None, accountPoll=True,
+                  accountName=rows[0]['account_name'], **poll_result(rows))
+    if details:
+        by_sop = defaultdict(list)
+        for row in rows:
+            by_sop[row['sop_id'], row['sop_name'] or row['name']].append(row)
+        record['sopResults'] = [dict(sopId=key, sopName=name, **poll_result(members))
+                                for (key, name), members in by_sop.items()]
+
+
+def collection_page_rows(db, group_id, sop_id, page, limit, kind):
+    from jira_pagination import page_window
+    predicates = []
+    params = dict(group=group_id, sop=sop_id, size=limit, start=0)
+    if group_id:
+        predicates.append('c.group_id=:group')
+    if sop_id:
+        predicates.append('c.sop_id=:sop')
+    if kind == 'poll':
+        predicates.append("c.source='poll'")
+    elif kind == 'dispatch':
+        predicates.append("c.source IN ('schedule','web','dingtalk')")
+    where = ' WHERE ' + ' AND '.join(predicates) if predicates else ''
+    grouped = kind == 'poll' or (kind == 'all' and not sop_id)
+    representative = 'c.poll_batch_id'
+    if grouped and sop_id:
+        representative = """(SELECT m.request_id FROM jira_collections m
+            WHERE m.poll_batch_id=c.poll_batch_id AND m.sop_id=:sop ORDER BY m.request_id LIMIT 1)"""
+    pagination = {}
+    if page is not None:
+        total = db.execute('SELECT COUNT(*) FROM jira_collections c' + where, params).fetchone()[0]
+        if grouped:
+            # 从新批次的索引扣除重复行，旧记录无需分组。
+            hidden = [p for p in predicates if p != "c.source='poll'"]
+            hidden += ['c.poll_batch_id IS NOT NULL', 'c.request_id<>' + representative]
+            total -= db.execute('SELECT COUNT(*) FROM jira_collections c WHERE ' + ' AND '.join(hidden), params).fetchone()[0]
+        pagination, params['start'] = page_window(total, page, limit)
+        if total == 0:
+            return [], pagination
+    if grouped:
+        predicates.append('(c.poll_batch_id IS NULL OR c.request_id=' + representative + ')')
+        where = ' WHERE ' + ' AND '.join(predicates)
+    # 大历史库按时间索引倒序取得当页，避免按来源取出全部记录再排序。
+    records = [dict(r) for r in db.execute("""SELECT request_id AS requestId,name,group_id AS groupId,
+        sop_id AS sopId,sop_name AS sopName,source,state,reason,count,created_at AS createdAt,
+        finished_at AS finishedAt,poll_batch_id AS pollBatchId
+        FROM jira_collections c INDEXED BY idx_jira_collection_page""" + where +
+        " ORDER BY created_at DESC,request_id DESC LIMIT :size OFFSET :start", params)]
+    if grouped:
+        for record in records:
+            if record['pollBatchId']:
+                summarize_account_poll(db, record, sop_id, kind == 'poll')
+    return records, pagination
+
+
+def collection_records(store, group_id, sop_id, kind, page, limit):
+    from jira_pagination import validate_page
+    if group_id:
+        uuid.UUID(group_id)
+    if sop_id:
+        uuid.UUID(sop_id)
+    if kind not in ('poll', 'dispatch'):
+        raise ValueError('记录类型无效。')
+    validate_page(page, limit)
+    with store._connect() as db:
+        db.execute('BEGIN')
+        records, pagination = collection_page_rows(db, group_id, sop_id, page, limit, kind)
+    return {**pagination, 'items': records}
 
 
 def board(store, group_id='', before=None, limit=50, project='', task='', state='', sop_id='', *, page=None, collection_page=None, collection_limit=20):
@@ -356,9 +465,14 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
     validate_page(collection_page, collection_limit)
     # 采集记录仍各自承担派发资格；这里只投影每张工单的当前状态。
     # 游标使用首次入池 ID，重复采集、返工不会把已翻过的工单移到另一页。
-    query = '''WITH ranked AS (
+    source_filters = '''(:group_id='' OR c.group_id=:group_id)
+                AND (:task='' OR instr(lower(b.title),lower(:task))>0 OR instr(lower(c.name),lower(:task))>0)
+                AND (:sop_id='' OR c.sop_id=:sop_id OR EXISTS (
+                    SELECT 1 FROM workflow_jira_runs j JOIN workflow_sop_context s USING(workflow_id)
+                    JOIN workflow_task_bindings t USING(workflow_id) JOIN workflow_allocations a USING(workflow_id)
+                    WHERE t.task_definition_id=c.task_id AND a.group_id=c.group_id AND j.server_key=b.server_key AND j.issue_key=b.issue_key AND s.sop_id=:sop_id))'''
+    query = f'''WITH ranked AS (
         SELECT p.*,c.name,c.group_id,c.task_id,c.created_at,c.finished_at,c.source,
-            (SELECT MIN(all_items.id) FROM jira_pool_items all_items WHERE all_items.server_key=p.server_key AND all_items.issue_key=p.issue_key) AS issue_id,
             MAX(c.finished_at) OVER issue AS collected_at,
             MIN(CASE WHEN p.state IN ('pending','reserved') AND c.state='ready'
                 THEN COALESCE(p.candidate_queued_at,c.finished_at,c.created_at) END) OVER issue AS queued_at,
@@ -408,7 +522,8 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
         LEFT JOIN workflows w ON w.workflow_id=claim.workflow_id
         WHERE r.position=1
     ), board_items AS (
-        SELECT r.issue_id AS id,r.request_id,r.server_key,r.issue_key,r.latest_title AS title,r.latest_people AS people_json,r.latest_details AS details_json,
+        SELECT (SELECT MIN(p.id) FROM jira_pool_items p WHERE p.server_key=r.server_key AND p.issue_key=r.issue_key) AS id,
+            r.request_id,r.server_key,r.issue_key,r.latest_title AS title,r.latest_people AS people_json,r.latest_details AS details_json,
             CASE WHEN w.workflow_id IS NOT NULL THEN 'bound' WHEN :sop_id<>'' AND r.state='bound' THEN 'consumed' ELSE r.state END AS state,
             r.reservation_id,w.workflow_id,r.name,r.group_id,r.task_id,r.created_at,r.finished_at,
             r.collected_at,r.queued_at,r.source,w.status AS run_status,w.finished_at AS run_finished_at,
@@ -419,46 +534,63 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
                 AND g.status IN ('pending','held') ORDER BY g.created_at DESC LIMIT 1) AS waitingFor
         FROM current_items r LEFT JOIN workflows w ON w.workflow_id=r.current_workflow_id
         LEFT JOIN jira_execution_history h ON h.workflow_id=w.workflow_id
-    ), filtered AS (
-        SELECT b.* FROM board_items b
-        WHERE (:project='' OR substr(b.issue_key,1,instr(b.issue_key,'-')-1)=:project)
-            AND (:state='' OR COALESCE(b.run_status,b.state)=:state)
-            AND EXISTS (SELECT 1 FROM jira_pool_items p JOIN jira_collections c USING(request_id)
-                WHERE p.server_key=b.server_key AND p.issue_key=b.issue_key
-                    AND (:group_id='' OR c.group_id=:group_id)
-                    AND (:task='' OR c.name LIKE :task_pattern) AND (:sop_id='' OR c.sop_id=:sop_id OR EXISTS (
-                        SELECT 1 FROM workflow_jira_runs j JOIN workflow_sop_context s USING(workflow_id)
-                        JOIN workflow_task_bindings t USING(workflow_id) JOIN workflow_allocations a USING(workflow_id)
-                        WHERE t.task_definition_id=c.task_id AND a.group_id=c.group_id AND j.server_key=b.server_key AND j.issue_key=b.issue_key AND s.sop_id=:sop_id)))
-    ) '''
-    params = {'group_id': group_id, 'project': project, 'task': task, 'task_pattern': '%'+task+'%',
+    )
+    SELECT b.* FROM board_items b
+    WHERE (:project='' OR b.issue_key=:project COLLATE NOCASE
+        OR substr(b.issue_key,1,instr(b.issue_key,'-')-1)=:project COLLATE NOCASE
+        OR substr(b.issue_key,instr(b.issue_key,'-')+1)=:project)
+        AND (:state='' OR COALESCE(b.run_status,b.state)=:state)
+        AND EXISTS (SELECT 1 FROM jira_pool_items p JOIN jira_collections c USING(request_id)
+            WHERE p.server_key=b.server_key AND p.issue_key=b.issue_key AND {source_filters})
+    '''
+    params = {'group_id': group_id, 'project': project.strip(), 'task': task.strip(),
               'sop_id': sop_id, 'state': state, 'before': before, 'limit': limit + 1}
     with store._connect() as db:
         # 页面、汇总与来源读取同一快照，避免采集或绑定途中出现不一致。
         db.execute('BEGIN')
+        # 每张匹配工单只投影一次，连接关闭时 SQLite 自动释放这张临时表。
+        db.execute('CREATE TEMP TABLE filtered_jira_issues AS ' + query, params)
         pagination = {}
         offset = 0
         if page is not None:
-            total = db.execute(query + 'SELECT COUNT(*) FROM filtered', params).fetchone()[0]
+            total = db.execute('SELECT COUNT(*) FROM filtered_jira_issues').fetchone()[0]
             pagination, offset = page_window(total, page, limit)
         params['offset'] = offset
-        rows = db.execute(query + '''SELECT * FROM filtered WHERE (:before IS NULL OR id<:before)
+        rows = db.execute('''SELECT * FROM filtered_jira_issues WHERE (:before IS NULL OR id<:before)
             ORDER BY id DESC LIMIT :limit OFFSET :offset''', params).fetchall()
-        collection_pagination = {}
-        collection_offset = 0
-        if collection_page is not None:
-            total = db.execute("SELECT COUNT(*) FROM jira_collections WHERE (?='' OR group_id=?) AND (?='' OR sop_id=?)", (group_id, group_id, sop_id, sop_id)).fetchone()[0]
-            collection_pagination, collection_offset = page_window(total, collection_page, collection_limit)
-        collections = db.execute('''SELECT request_id AS requestId,name,group_id AS groupId,sop_id AS sopId,sop_name AS sopName,source,state,reason,count,
-            created_at AS createdAt,finished_at AS finishedAt FROM jira_collections
-            WHERE (?='' OR group_id=?) AND (?='' OR sop_id=?) ORDER BY created_at DESC,request_id DESC LIMIT ? OFFSET ?''', (group_id, group_id, sop_id, sop_id, collection_limit if collection_page is not None else 50, collection_offset)).fetchall()
-        projects = db.execute(query + '''SELECT substr(issue_key,1,instr(issue_key,'-')-1) AS project,
+        collections, collection_pagination = collection_page_rows(
+            db, group_id, sop_id, collection_page, collection_limit if collection_page is not None else 50, 'all')
+        project_rows = db.execute('''SELECT substr(issue_key,1,instr(issue_key,'-')-1) AS project,
             MAX(collected_at) AS lastCollectedAt,
             SUM(CASE WHEN state='pending' THEN 1 ELSE 0 END) AS pending,
             SUM(CASE WHEN run_status='running' THEN 1 ELSE 0 END) AS running
-            FROM filtered GROUP BY substr(issue_key,1,instr(issue_key,'-')-1) ORDER BY project''', params).fetchall()
+            FROM filtered_jira_issues GROUP BY substr(issue_key,1,instr(issue_key,'-')-1) ORDER BY project''').fetchall()
+        projects = {row['project']: {**row, 'executorGroups': []} for row in project_rows}
+        # 先去重项目与来源分组，再关联登记数量，避免多工单、多次采集重复计算机器。
+        group_counts = db.execute(f'''WITH project_groups AS (
+            SELECT DISTINCT substr(b.issue_key,1,instr(b.issue_key,'-')-1) AS project,c.group_id
+            FROM filtered_jira_issues b JOIN jira_pool_items p ON p.server_key=b.server_key AND p.issue_key=b.issue_key
+            JOIN jira_collections c ON c.request_id=p.request_id
+            WHERE {source_filters}
+        ), counts AS (
+            SELECT group_id,SUM(debug_mode=0) AS normal,SUM(debug_mode=1) AS debug
+            FROM registered_agents
+            WHERE deleted_at IS NULL AND 'executor' IN (SELECT value FROM json_each(config,'$.capabilities'))
+            GROUP BY group_id
+        )
+        SELECT pg.project,pg.group_id AS groupId,g.name AS groupName,
+            COALESCE(counts.normal,0) AS normal,COALESCE(counts.debug,0) AS debug
+        FROM project_groups pg LEFT JOIN agent_groups g ON g.id=pg.group_id
+        LEFT JOIN counts ON counts.group_id=pg.group_id
+        ORDER BY pg.project,g.name,pg.group_id''', params)
+        for row in group_counts:
+            group = dict(row)
+            projects[group.pop('project')]['executorGroups'].append(group)
+        from jira_sop import current_sources_for_page, context
+        page_rows = rows[:limit]
+        sources = current_sources_for_page(db, page_rows, group_id)
         items = []
-        for row in rows[:limit]:
+        for row in page_rows:
             item = dict(row)
             details = item.pop('details_json')
             if sop_id:
@@ -485,8 +617,7 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
                 WHERE p.server_key=? AND p.issue_key=? AND (?='' OR c.group_id=?)
             ) WHERE position=1 ORDER BY name,taskId,groupId''',
                 (row['server_key'], row['issue_key'], group_id, group_id))]
-            from jira_sop import current_sources, context
-            item['currentSources'] = current_sources(db, row['server_key'], row['issue_key'], group_id)
+            item['currentSources'] = sources.get((row['server_key'], row['issue_key']), [])
             if sop_id:
                 item['sources'] = [s for s in item['sources'] if s['sopId'] == sop_id]
                 item['currentSources'] = [s for s in item['currentSources'] if s['sopId'] == sop_id]
@@ -513,14 +644,18 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
             from workflow_jira import execution_result
             item['executionResult'] = execution_result(db, item['workflow_id'])
             items.append(item)
-        from jira_sop import options
-        return {**pagination, 'collectionPagination': collection_pagination, 'sops': options(db, group_id), 'projects': [dict(r) for r in projects], 'items': items, 'collections': [dict(r) for r in collections],
+        return {**pagination, 'collectionPagination': collection_pagination, 'sops': [], 'projects': list(projects.values()), 'items': items, 'collections': collections,
                 'nextCursor': rows[limit - 1]['id'] if len(rows) > limit else None}
 
 
-async def tick(gateway):
+async def tick(gateway, *, interrupted=False):
     with gateway.store._connect() as db:
-        rows = db.execute("SELECT request_id FROM jira_collections WHERE state='waiting' AND source='poll' ORDER BY created_at LIMIT 10").fetchall()
+        # 单一中央采集循环已确认上一轮退出，才结清其遗留记录；慢查询仍由原轮次完成。
+        if interrupted:
+            from workflow_store import utc_now
+            db.execute("""UPDATE jira_collections SET state='failed',reason='上一轮采集异常退出。',finished_at=?
+                WHERE source='poll' AND state='collecting'""", (utc_now(),))
+        rows = db.execute("SELECT MIN(request_id) AS request_id FROM jira_collections WHERE state='waiting' AND source='poll' GROUP BY COALESCE(poll_batch_id,request_id) ORDER BY MIN(created_at) LIMIT 10").fetchall()
     for row in rows:
         await collect(gateway, row['request_id'])
     from jira_issue_details import backfill

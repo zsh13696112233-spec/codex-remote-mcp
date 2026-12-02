@@ -9,7 +9,7 @@ import tools.jackson.databind.ObjectMapper;
 final class DingTalkResultText {
   private static final ObjectMapper JSON = new ObjectMapper();
   private static final Pattern RESULT_KEY =
-      Pattern.compile("\\\"(?:jiraComment|jiraDeveloper)\\\"\\s*:");
+      Pattern.compile("\\\"(?:jiraComment|jiraDeveloper|notificationRecipient)\\\"\\s*:");
   private static final Pattern OUTCOME_KEY = Pattern.compile("\\\"(?:outcome|summary)\\\"\\s*:");
   private static final String INVALID = "步骤结果暂时无法展示，请查看任务详情。";
 
@@ -57,7 +57,9 @@ final class DingTalkResultText {
           continue;
         }
         if (!value.isObject()
-            || !(value.has("jiraComment") || value.has("jiraDeveloper"))
+            || !(value.has("jiraComment")
+                || value.has("jiraDeveloper")
+                || value.has("notificationRecipient"))
             || !(value.has("outcome") || value.has("summary"))) return null;
         if (!value.path("summary").isTextual()
             || value.path("summary").asText().isBlank()

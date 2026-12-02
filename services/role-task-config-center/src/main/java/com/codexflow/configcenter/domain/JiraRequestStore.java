@@ -101,6 +101,11 @@ public class JiraRequestStore {
 
   @Transactional
   public ObjectNode enqueue(String taskId, String source, String token) {
+    return enqueue(taskId, source, token, null);
+  }
+
+  @Transactional
+  public ObjectNode enqueue(String taskId, String source, String token, String debugExecutorId) {
     jdbc.queryForObject(
         "SELECT id FROM codex_group_write_lock WHERE id=1 FOR UPDATE", Integer.class);
     ObjectNode value = spec(taskId);
@@ -109,25 +114,61 @@ public class JiraRequestStore {
       schedules.consumeForJiraPool(taskId, token);
       scheduleValue = schedule(taskId);
     }
-    var existing =
-        jdbc.queryForList(
-            "SELECT id FROM codex_jira_requests WHERE task_definition_id=? AND source=? AND state IN ('pending','waiting','dispatching') ORDER BY created_at",
-            taskId,
-            source);
-    if (!source.equals("schedule") && !existing.isEmpty())
-      return status(existing.get(0).get("id").toString());
+    if (!source.equals("schedule")) {
+      var existing =
+          jdbc.queryForList(
+              "SELECT id FROM codex_jira_requests WHERE task_definition_id=? AND source=? AND state IN ('pending','waiting','dispatching') ORDER BY created_at LIMIT 1",
+              String.class,
+              taskId,
+              source);
+      if (!existing.isEmpty()) {
+        var pending = status(existing.get(0));
+        String selected = pending.path("spec").path("debugExecutorId").asText(null);
+        if (!java.util.Objects.equals(selected, debugExecutorId))
+          throw new ConflictFailure(
+              "已有待处理请求，执行机选择为" + (selected == null ? "自动分配" : selected) + "。请等待该请求结束。");
+        return pending;
+      }
+    }
+    if (debugExecutorId != null) runs.selectDebugExecutor(value, debugExecutorId);
+    String snapshotId = snapshot(value);
+    if (scheduleValue != null) {
+      var waiting =
+          jdbc.queryForList(
+              "SELECT id,schedule_json FROM codex_jira_requests WHERE task_definition_id=? AND awaiting_collection=TRUE AND spec_snapshot_id=? AND source='schedule' AND state IN ('pending','waiting') AND reservation_id IS NULL AND workflow_id IS NULL ORDER BY created_at FOR UPDATE",
+              taskId,
+              snapshotId);
+      for (var row : waiting)
+        if (scheduleValue.equals(row.get("schedule_json"))) return status(row.get("id").toString());
+    }
     String id = UUID.randomUUID().toString();
     var now = Timestamp.from(Instant.now());
     jdbc.update(
-        "INSERT INTO codex_jira_requests(id,task_definition_id,source,spec_json,spec_snapshot_id,schedule_json,state,created_at,updated_at) VALUES(?,?,?,'{}',?,?,'pending',?,?)",
+        "INSERT INTO codex_jira_requests(id,task_definition_id,source,spec_json,spec_snapshot_id,schedule_json,awaiting_collection,state,created_at,updated_at) VALUES(?,?,?,'{}',?,?,?,'pending',?,?)",
         id,
         taskId,
         source,
-        snapshot(value),
+        snapshotId,
         scheduleValue,
+        scheduleValue != null,
         now,
         now);
     return status(id);
+  }
+
+  public tools.jackson.databind.node.ArrayNode sopOptions(String group) {
+    var result = json.newObject().arrayNode();
+    for (var row :
+        jdbc.queryForList(
+            "SELECT id,name FROM codex_sop_sops WHERE deleted=FALSE AND (?='' OR group_id=?) ORDER BY name,id",
+            group,
+            group)) {
+      result
+          .addObject()
+          .put("sopId", row.get("id").toString())
+          .put("sopName", row.get("name").toString());
+    }
+    return result;
   }
 
   public tools.jackson.databind.node.ArrayNode scheduleOverview(String group) {
@@ -192,11 +233,19 @@ public class JiraRequestStore {
   @Transactional
   public void validate(String id) {
     var r = jdbc.queryForMap("SELECT * FROM codex_jira_requests WHERE id=? FOR UPDATE", id);
-    if (!requestSpec(r).equals(spec(r.get("task_definition_id").toString())))
+    ObjectNode frozen = (ObjectNode) requestSpec(r);
+    frozen.remove("debugExecutorId");
+    if (!frozen.equals(spec(r.get("task_definition_id").toString())))
       throw new ConflictFailure("任务配置已变化，旧待办停止派发。");
     if (r.get("schedule_json") != null
         && !r.get("schedule_json").equals(schedule(r.get("task_definition_id").toString())))
       throw new ConflictFailure("定时配置已变化，旧待办停止派发。");
+  }
+
+  public void collectionReady(String id) {
+    jdbc.update(
+        "UPDATE codex_jira_requests SET awaiting_collection=FALSE WHERE id=? AND awaiting_collection=TRUE",
+        id);
   }
 
   public void state(String id, String state, String reason) {
@@ -230,7 +279,13 @@ public class JiraRequestStore {
     var task = tasks.findForUpdate(taskId).orElseThrow();
     PreparedRun prepared =
         r.get("workflow_id") == null
-            ? launches.reserveBound(taskId, r.get("source").toString(), binding).prepared()
+            ? launches
+                .reserveBound(
+                    taskId,
+                    r.get("source").toString(),
+                    binding,
+                    requestSpec(r).path("debugExecutorId").asText(null))
+                .prepared()
             : runs.getPrepared(r.get("workflow_id").toString());
     jdbc.update(
         "UPDATE codex_jira_requests SET workflow_id=? WHERE id=?", prepared.workflowId(), id);

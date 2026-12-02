@@ -71,6 +71,7 @@ class DingTalkResultTextTest {
         new String[] {
           "{\"jiraComment\":{},\"summary\":",
           "{\"jiraDeveloper\":{},\"outcome\":\"blocked\"}",
+          "{\"notificationRecipient\":{},\"outcome\":\"blocked\"}",
           result() + " trailing"
         }) {
       assertThat(DingTalkResultText.display(text)).isEqualTo("步骤结果暂时无法展示，请查看任务详情。");

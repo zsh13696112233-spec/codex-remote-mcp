@@ -1,6 +1,7 @@
 package com.codexflow.configcenter.domain;
 
 import com.codexflow.configcenter.dto.RoleSaveRequest;
+import com.codexflow.configcenter.dto.RoleSummary;
 import com.codexflow.configcenter.dto.SopSaveRequest;
 import com.codexflow.configcenter.dto.SopStepRequest;
 import com.codexflow.configcenter.dto.TaskDefinitionSaveRequest;
@@ -18,7 +19,8 @@ import tools.jackson.databind.node.ObjectNode;
 @Service
 public class ConfigService {
 
-  private static final Set<String> SUPPORTED_MODELS = Set.of("gpt-6-astra", "gpt-6.1-sol");
+  private static final Set<String> SUPPORTED_MODELS =
+      Set.of("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra");
   private static final Set<String> EXECUTOR_TYPES = Set.of("local", "remote");
   private static final Set<String> ADVANCE_MODES = Set.of("automatic", "semi_automatic");
   private static final String JIRA_VALUE_PATTERN =
@@ -105,6 +107,16 @@ public class ConfigService {
       values =
           roles.findByDeletedFalseAndNameContainingIgnoreCaseOrderByCreatedAtDesc(normalize(query));
     return values.stream().map(json::role).toList();
+  }
+
+  @Transactional(readOnly = true)
+  public List<RoleSummary> listRoleSummaries() {
+    return roles.findByDeletedFalseOrderByCreatedAtDesc();
+  }
+
+  @Transactional(readOnly = true)
+  public ObjectNode getRole(String id) {
+    return json.role(findRole(id));
   }
 
   /** 创建角色并返回稳定的 API JSON。 */

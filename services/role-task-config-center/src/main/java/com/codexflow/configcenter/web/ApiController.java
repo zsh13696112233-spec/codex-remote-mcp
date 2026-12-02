@@ -3,6 +3,7 @@ package com.codexflow.configcenter.web;
 import com.codexflow.configcenter.application.WorkflowRunService;
 import com.codexflow.configcenter.domain.ConfigService;
 import com.codexflow.configcenter.dto.RoleSaveRequest;
+import com.codexflow.configcenter.dto.RoleSummary;
 import com.codexflow.configcenter.dto.SopSaveRequest;
 import com.codexflow.configcenter.dto.TaskDefinitionSaveRequest;
 import jakarta.validation.Valid;
@@ -42,6 +43,16 @@ public class ApiController {
       @RequestParam(name = "q", defaultValue = "") String query,
       @RequestParam(defaultValue = "") String groupId) {
     return service.listRoles(query, groupId);
+  }
+
+  @GetMapping("/roles/summaries")
+  public List<RoleSummary> roleSummaries() {
+    return service.listRoleSummaries();
+  }
+
+  @GetMapping("/roles/{id}")
+  public ObjectNode role(@PathVariable String id) {
+    return service.getRole(id);
   }
 
   /** 创建角色并返回 HTTP 201。 */
@@ -144,8 +155,9 @@ public class ApiController {
 
   /** 使用任务定义最新配置提交运行并返回 HTTP 202。 */
   @PostMapping("/task-definitions/{id}/runs")
-  public ResponseEntity<ObjectNode> run(@PathVariable String id) {
-    return ResponseEntity.accepted().body(workflowRuns.runLatest(id));
+  public ResponseEntity<ObjectNode> run(
+      @PathVariable String id, @RequestParam(required = false) String debugExecutorId) {
+    return ResponseEntity.accepted().body(workflowRuns.runLatest(id, debugExecutorId));
   }
 
   /** 查询指定任务定义的运行历史。 */

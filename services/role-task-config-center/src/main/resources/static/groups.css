@@ -59,3 +59,24 @@ main{min-width:0}
 .group-table { --group-action-inset:10px; }
 .group-table td .actions button { padding-inline:var(--group-action-inset); border-width:1px; }
 .group-table .group-operation-label { display:inline-block; padding-left:calc(var(--group-action-inset) + 1px); }
+
+.role-table { min-width:740px; table-layout:fixed; }
+.role-table :is(th, td) { box-sizing:border-box; padding:12px 16px; }
+.role-table thead th:nth-child(1) { width:48px; }
+.role-table thead th:nth-child(3) { width:13%; }
+.role-table thead th:nth-child(4) { width:20%; }
+.role-table thead th:nth-child(5) { width:23%; }
+.role-table thead th:nth-child(6) { width:clamp(136px,15%,220px); }
+.role-table .role-table-name { background:transparent; color:inherit; white-space:normal; overflow-wrap:anywhere; }
+.role-table input[data-group-item] { display:block; margin:0; accent-color:var(--p); }
+.role-table .group-tag { margin:0; max-width:100%; box-sizing:border-box; white-space:normal; overflow-wrap:anywhere; }
+.role-table tbody tr:has(input:checked) { background:#f6f4ff; }
+.role-table tbody tr:last-child > * { border-bottom:0; }
+.role-table button[data-action="delete-role"] { border-color:transparent; background:transparent; color:#969aaa; }
+.role-table button[data-action="delete-role"]:hover { background:#fff3f2; color:#c44747; }
+
+.role-list .run-pagination { margin:0; font-size:12px; color:#8791a3; }
+.role-list .run-pagination .actions { margin:0; }
+.role-list .run-pagination button:disabled { opacity:.45; cursor:not-allowed; }
+#roleDialog { width:min(800px,94vw); }
+#roleDutyText { height:clamp(160px,32vh,340px); line-height:1.65; }

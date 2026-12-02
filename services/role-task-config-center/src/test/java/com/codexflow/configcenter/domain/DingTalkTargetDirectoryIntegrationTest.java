@@ -75,6 +75,11 @@ class DingTalkTargetDirectoryIntegrationTest {
             List.of(
                 new DingTalkTargetDirectory.RemotePerson("user-tree", "王五", "平台组", List.of("3")))));
 
+    var group = targets.discoverGroup(clientId, "chat", "群聊");
+    assertThat(targets.list(clientId, "GROUP"))
+        .extracting(DingTalkTargetDirectory.TargetView::id)
+        .containsExactly(group.id());
+    assertThat(targets.list(clientId)).hasSize(2);
     DingTalkTargetDirectory.DirectoryView directory = targets.directory(clientId);
 
     assertThat(directory.departments())

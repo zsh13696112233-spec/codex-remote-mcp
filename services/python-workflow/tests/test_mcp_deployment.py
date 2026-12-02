@@ -133,10 +133,11 @@ class McpStoreTests(unittest.TestCase):
             self.registry.delete_group(self.group)
 
     def test_workflow_submission_rework_and_central_dispatch_obey_occupation(self):
-        with patch('agent_registry.sidecar_token_path', return_value=r'C:\test\sidecar.token'):
-            self.registry.save_agent({**self.machine, 'capabilities': ['supervisor', 'executor']}, self.agent)
-        self.registry.record_test(self.agent, True)
-        spec = {'workflowId': 'mcp-interlock', 'name': '互斥测试', 'supervisorAgentId': self.agent,
+        from workflow_resources import can_start_document_chat
+        with patch('agent_registry.sidecar_token_path', return_value=str(Path(self.temp.name) / 'sidecar.token')):
+            supervisor = self.registry.save_agent({'ip': '127.0.0.1', 'port': 4501, 'capabilities': ['supervisor']})
+        self.registry.record_test(supervisor['agentId'], True)
+        spec = {'workflowId': 'mcp-interlock', 'name': '互斥测试', 'supervisorAgentId': supervisor['agentId'],
                 'nodes': [{'id': 'a', 'agentId': self.agent, 'prompt': 'test'}]}
         self.store.create_workflow(spec)
         self.manager.create(self.body)
@@ -144,6 +145,8 @@ class McpStoreTests(unittest.TestCase):
         with self.store._connect() as db:
             db.execute("UPDATE workflows SET status='failed' WHERE workflow_id='mcp-interlock'")
         self.assertIsNotNone(self.manager.store.claim())
+        with self.store._connect() as db:
+            self.assertFalse(can_start_document_chat(db, self.agent))
         with self.assertRaises(ValueError):
             self.store.create_workflow({**spec, 'workflowId': 'another'})
         with self.assertRaises(ValueError):

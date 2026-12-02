@@ -53,10 +53,10 @@ public class WorkflowRunService {
   }
 
   /** 使用任务定义的最新配置创建并提交一次运行。 */
-  public ObjectNode runLatest(String taskId) {
+  public ObjectNode runLatest(String taskId, String debugExecutorId) {
     if (jiraPool != null && store.jiraSchedulingSpec(taskId) != null)
-      return jiraPool.getObject().enqueue(taskId, "web", null);
-    return launchLatest(taskId, "web", "任务已从网页启动。");
+      return jiraPool.getObject().enqueue(taskId, "web", null, debugExecutorId);
+    return launchLatest(taskId, "web", "任务已从网页启动。", null, debugExecutorId);
   }
 
   /** 使用任务定义的最新配置执行一次定时运行。 */
@@ -66,7 +66,7 @@ public class WorkflowRunService {
 
   public ObjectNode runScheduled(String taskId, String token) {
     ObjectNode preview = store.jiraSchedulingSpec(taskId);
-    if (preview == null) return launchLatest(taskId, "schedule", "定时任务已启动。", token);
+    if (preview == null) return launchLatest(taskId, "schedule", "定时任务已启动。", token, null);
     return jiraPool.getObject().enqueue(taskId, "schedule", token);
   }
 
@@ -395,18 +395,13 @@ public class WorkflowRunService {
     }
   }
 
-  private ObjectNode launchLatest(String taskId, String source, String notice) {
-    return launchLatest(taskId, source, notice, null);
-  }
-
-  private ObjectNode launchLatest(String taskId, String source, String notice, String token) {
+  private ObjectNode launchLatest(
+      String taskId, String source, String notice, String token, String debugExecutorId) {
     boolean notifyDingTalk = store.notifyDingTalk(taskId);
     if (notifyDingTalk) dingtalkNotifications.validate(taskId);
     releaseTerminalOccupant(taskId);
     TaskLaunchStore.LaunchReservation reservation =
-        token == null
-            ? launches.reserveLatest(taskId, source)
-            : launches.reserveLatest(taskId, source, token);
+        launches.reserveLatest(taskId, source, token, debugExecutorId);
     return submitReservation(reservation, source, notice);
   }
 
@@ -423,9 +418,7 @@ public class WorkflowRunService {
       }
       submissionStarted = true;
       ObjectNode result = submitPrepared(prepared);
-      if (notificationReserved)
-        dingtalkNotifications.submitted(
-            prepared.workflowId(), notice, prepared.payload().path("jiraReservation"));
+      if (notificationReserved) dingtalkNotifications.submitted(prepared, notice);
       return result;
     } catch (RuntimeException error) {
       String status = store.runStatus(prepared.workflowId());

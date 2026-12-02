@@ -48,8 +48,8 @@ class WorkflowConsoleApplicationTest {
         .flatExtracting(entry -> entry.getKey().getPatternValues())
         .containsExactlyInAnyOrder(
             "/api/workflows/{workflowId}/messages",
-            "/api/workflows/{workflowId}/documents/{documentId}/workspace",
-            "/api/workflows/{workflowId}/documents/{documentId}/messages",
+            "/api/workflows/{workflowId}/{scope:documents|steps}/{targetId}/workspace",
+            "/api/workflows/{workflowId}/{scope:documents|steps}/{targetId}/messages",
             "/api/workflows/{workflowId}/advance/{gateId}/confirm",
             "/api/workflows/{workflowId}/advance/{gateId}/hold");
     assertThat(apiMethods)

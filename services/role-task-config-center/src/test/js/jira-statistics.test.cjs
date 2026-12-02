@@ -58,6 +58,30 @@ test('manual completion contributes to total and developer passes with its own c
  assert.match(h.nodes['#jiraStatsBody'].innerHTML,/data-stat-category="completed_no_submission" data-stat-group="" data-stat-developer="甲">1<\/button>/);
 });
 
+test('unconfirmed submissions count as passes without a summary column or detail filter',async()=>{
+ const h=fixture();
+ const counts={total:1,submissionUnknown:1,passed:1,blocked:0};
+ h.ctx.api=async()=>({summary:counts,groups:[{groupId:'group',...counts}],developers:[{developer:'甲',...counts}],generatedAt:'now'});
+ for(const view of ['statistics','developers']){
+  h.ctx.jiraView=view;
+  await h.run('loadJiraStatistics()');
+  const html=h.nodes['#jiraStatsBody'].innerHTML;
+  assert.doesNotMatch(html,/提交未确认|data-stat-category="submission_unknown"/);
+  const [header,row]=html.match(/<tr>.*?<\/tr>/g);
+  const columns=view==='statistics'?8:7;
+  assert.equal((header.match(/<th>/g)||[]).length,columns);
+  assert.equal((row.match(/<td>/g)||[]).length,columns);
+  assert.match(html,/data-stat-category="passed"[^>]*>1<\/button>/);
+ }
+
+ h.nodes['#jiraStatsDetails']={open:true};
+ for(const k of ['#jiraStatsItems','#jiraStatsCategory','#jiraStatsDetailRefresh'])h.nodes[k]={innerHTML:''};
+ h.ctx.api=async()=>({items:[{issueKey:'TEST-1',title:'待核实',groupIds:[],developer:'甲',status:'submission_unknown',flowStatus:'passed'}],generatedAt:'now'});
+ await h.run("showJiraStatItems({category:'passed'})");
+ assert.doesNotMatch(h.nodes['#jiraStatsItems'].innerHTML,/<option value="submission_unknown"/);
+ assert.match(h.nodes['#jiraStatsItems'].innerHTML,/<small>历史 SOP 未记录 · 流程通过（提交未确认）<\/small>/);
+});
+
 test('legacy rework remains readable without a business-verdict filter',async()=>{
  const h=fixture();
  h.nodes['#jiraStatsDetails']={open:true};
@@ -71,7 +95,7 @@ test('legacy rework remains readable without a business-verdict filter',async()=
 test('flow pass rate excludes pending and cancellation and sends SOP filter',async()=>{
  const h=fixture();let url;
  h.run("jiraStatsSop='selected-sop'");
- h.ctx.api=async u=>{url=u;return {summary:{total:10,passed:2,blocked:1},groups:[],developers:[],generatedAt:'now'}};
+ h.ctx.api=async u=>{url=u;return {sops:[{sopId:'selected-sop',sopName:'当前流程'}],summary:{total:10,passed:2,blocked:1},groups:[],developers:[],generatedAt:'now'}};
  await h.run('loadJiraStatistics()');
  assert.match(url,/sopId=selected-sop/);
  assert.match(h.nodes['#jiraStatsBody'].innerHTML,/66.7%/);
@@ -89,4 +113,38 @@ test('developer tab has independent pages and the results tab retains full summa
  h.ctx.jiraView='statistics';await h.run('loadJiraStatistics()');
  assert.match(h.nodes['#jiraStatsBody'].innerHTML,/jira-stats-metrics/);
  assert.equal(h.run("jiraPage('developers').page"),2);
+});
+
+test('deleted SOP restored from URL returns to all SOPs and reloads statistics',async()=>{
+ const h=fixture(),urls=[];h.run("jiraStatsSop='deleted'");
+ h.ctx.api=async u=>{urls.push(u);return {...result,sops:[]}};
+ await h.run('loadJiraStatistics()');
+ assert.equal(urls.length,2);assert.match(urls[0],/sopId=deleted/);
+ assert.equal(new URL(urls[1],'http://localhost').searchParams.get('sopId'),'');
+ assert.equal(h.run('jiraStatsSop'),'');
+});
+
+test('SOP tab lists independent results, configured zero rows and scoped drilldowns',async()=>{
+ const h=fixture(),requests=[];h.ctx.jiraView='sopStats';
+ h.ctx.api=async url=>{
+   requests.push(url);
+   return {generatedAt:'now',sops:[{sopId:'repair',sopName:'<修复>'},{sopId:'empty',sopName:'零记录流程'}],
+     sopResults:[{sopId:'repair',sopName:'旧名称',total:1,passed:1,blocked:0},
+       {sopId:'acceptance',sopName:'历史验收',total:1,passed:0,blocked:1},
+       {sopId:null,sopName:null,total:1,passed:1,blocked:0}]};
+ };
+ await h.run('loadJiraStatistics()');
+ assert.match(requests[0],/bySop=true/);
+ const html=h.nodes['#jiraStatsBody'].innerHTML;
+ for(const label of ['&lt;修复>','历史验收','历史 SOP 未记录','零记录流程'])assert.ok(html.includes(label));
+ assert.match(html,/data-stat-sop="repair" data-stat-category="passed"[^>]*>1</);
+ assert.match(html,/data-stat-sop="acceptance" data-stat-category="blocked"[^>]*>1</);
+ assert.match(html,/data-stat-sop="empty" data-stat-category=""[^>]*>0</);
+ assert.equal(h.run("jiraPage('sopStats').total"),4);
+ for(const key of ['#jiraStatsFilter','#jiraStatsReset'])h.nodes[key]={};
+ h.run('bindJiraStatistics();showJiraStatItems=filters=>globalThis.clicked=filters');
+ for(const sop of ['acceptance','']){
+   h.nodes['#jiraStatsBody'].onclick({target:{closest:()=>({dataset:{statSop:sop,statCategory:'blocked',statGroup:'team',statDeveloper:''}})}});
+   assert.equal(h.ctx.clicked.sopId,sop);assert.equal(h.ctx.clicked.bySop,true);assert.equal(h.ctx.clicked.groupId,'team');
+ }
 });

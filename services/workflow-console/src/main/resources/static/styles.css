@@ -20,3 +20,7 @@ main{width:min(1480px,100%);margin:0 auto;padding:34px 5vw 56px}.lookup{min-heig
 .execution-detail p { margin-top: 8px; overflow-wrap: anywhere; }
 
 .chat-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
+
+.step-chat-link { align-self: center; white-space: nowrap; font: inherit; font-size: 16px; }
+a.step-chat-link { color: #2468bd; }
+button.step-chat-link:disabled { background: transparent; border: 0; color: #778398; cursor: default; }

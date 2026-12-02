@@ -281,7 +281,8 @@ class SidecarInternalApiTests(unittest.TestCase):
         self.assertEqual(self.client.post(path + "/state", headers=headers, json=body).status_code, 200)
         self.assertEqual(self.store.get_workflow("blocked-a")["termination"]["outcome"], "blocked")
         view = self.client.get("/internal/v1/workflows/blocked-a", headers=headers).json()
-        self.assertEqual(view["termination"]["jiraDeveloper"]["accountId"], "dev-1")
+        self.assertEqual(view["termination"]["outcome"], "blocked")
+        self.assertEqual(self.client.get("/workflows/blocked-a").json()["notificationRecipient"]["displayName"], "李四")
         self.assertEqual(self.client.post("/internal/v1/workflows/blocked-a/nodes/b/prepare", headers=headers, json={"dispatchId": "two"}).status_code, 400)
         self.assertTrue(self.store.has_supervisor_lease("blocked-a"))
         self.store.finish_business_termination("blocked-a")
@@ -295,7 +296,7 @@ class SidecarInternalApiTests(unittest.TestCase):
         prepared = self.client.post(path + "/prepare", headers=headers, json={"dispatchId": "one"})
         self.assertEqual(prepared.status_code, 200)
         value = result("success", "not_applicable")
-        value["jiraDeveloper"].update(status="not_applicable", accountType="", accountId="", displayName="", detail="")
+        value["notificationRecipient"] = None
         body = {"operation": "sync", "snapshot": {"status": "completed", "businessResult": value}}
         response = self.client.post(path + "/state", headers=headers, json=body)
         self.assertEqual(response.status_code, 200, response.text)
@@ -326,7 +327,7 @@ class SidecarInternalApiTests(unittest.TestCase):
         self.assertEqual(len(self.store.get_workflow('automatic-docs')['documents']), 7)
         public_view = self.client.get('/workflows/automatic-docs').json()
         self.assertEqual(public_view['jiraContext'],
-                         {'issueKey': 'TEST-1', 'developerStatus': 'resolved', 'developerName': '开发人'})
+                         {'issueKey': 'TEST-1', 'developerStatus': 'not_applicable', 'developerName': ''})
         self.assertEqual(self.client.post(path + '/state', headers=headers, json=body).status_code, 200)
         self.assertEqual(self.store.documents('automatic-docs', 'a')[0]['revision'], 1)
 

@@ -17,10 +17,10 @@ class MachineServiceTest {
   private final MachineService service = new MachineService(gateway, groups);
 
   @Test
-  void debugPriorityUsesDedicatedGatewayUpdate() {
-    var body = JsonNodeFactory.instance.objectNode().put("debugPriority", true);
-    service.updateDebugPriority("worker", body);
-    verify(gateway).put("/agents/worker/debug-priority", body);
+  void debugModeUsesDedicatedGatewayUpdate() {
+    var body = JsonNodeFactory.instance.objectNode().put("debugMode", true);
+    service.updateDebugMode("worker", body);
+    verify(gateway).put("/agents/worker/debug-mode", body);
     verifyNoInteractions(groups);
   }
 

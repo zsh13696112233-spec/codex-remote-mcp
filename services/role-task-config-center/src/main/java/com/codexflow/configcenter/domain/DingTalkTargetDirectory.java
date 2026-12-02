@@ -38,9 +38,12 @@ public class DingTalkTargetDirectory {
 
   @Transactional(readOnly = true)
   public List<TargetView> list(String clientId) {
-    return targets
-        .findByClientIdAndDeletedFalseOrderByTargetTypeAscDisplayNameAsc(clientId)
-        .stream()
+    return list(clientId, null);
+  }
+
+  @Transactional(readOnly = true)
+  public List<TargetView> list(String clientId, String type) {
+    return targets.listWithDepartments(clientId, type).stream()
         .map(DingTalkTargetDirectory::view)
         .toList();
   }
@@ -52,12 +55,7 @@ public class DingTalkTargetDirectory {
             .filter(value -> value.available)
             .map(DingTalkTargetDirectory::departmentView)
             .toList();
-    List<TargetView> people =
-        targets.findByClientIdAndDeletedFalseOrderByTargetTypeAscDisplayNameAsc(clientId).stream()
-            .filter(value -> "PERSON".equals(value.targetType))
-            .map(DingTalkTargetDirectory::view)
-            .toList();
-    return new DirectoryView(departmentViews, people);
+    return new DirectoryView(departmentViews, list(clientId, "PERSON"));
   }
 
   @Transactional

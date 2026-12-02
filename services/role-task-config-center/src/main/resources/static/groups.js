@@ -9,17 +9,20 @@ function groupName(id){return id?(groupState.items.find(g=>g.id===id)?.name||'�
 function groupOptions(id='',placeholder='请先选择分组'){return `<option value="">${placeholder}</option>`+groupState.items.map(g=>`<option value="${esc(g.id)}" ${id===g.id?'selected':''}>${esc(g.name)}</option>`).join('')}
 function groupMark(x){return `<span class="group-tag">${esc(x.groupName||groupName(x.groupId))}</span>`}
 function groupCheckbox(x){return `<input type="checkbox" data-group-item="${esc(x.id)}" aria-label="选择${esc(x.name)}归组">`}
-async function loadGroups(){
-  try{const result=await api('/api/groups');groupState.items=result.groups||[];groupState.error='';
+async function loadGroups(path='/api/groups',current=()=>true){
+  try{const result=await api(path);
+    if(!current())return;
+    groupState.items=result.groups||[];groupState.error='';
     if(groupState.selected&&!groupState.items.some(g=>g.id===groupState.selected)){
       groupState.selected='';runCatalogFilters.page=0;
       const url=new URL(location.href);url.searchParams.delete('groupId');url.searchParams.delete('runPage');history.replaceState(null,'',url);
     }}
-  catch(error){groupState.error='分组暂时无法加载，请刷新重试。'}
+  catch(error){if(current())groupState.error='分组暂时无法加载，请刷新重试。'}
 }
 function renderGroupFilter(){
-  const panel=$('#groupFilter'),active=groupedPages.includes(state.page);
-  panel.hidden=!active;$('.group-layout').classList.toggle('has-groups',active);
+  const sharedPanel=$('#groupFilter'),active=groupedPages.includes(state.page),machines=state.page==='machines';
+  sharedPanel.hidden=!active||machines;$('.group-layout').classList.toggle('has-groups',active);
+  const panel=machines?$('#machineGroupFilter'):sharedPanel;
   const countKey={roles:'roleCount',sops:'sopCount',tasks:'taskCount',schedules:'scheduleCount',machines:'machineCount',skills:'skillCount',mcps:'mcpCount'}[state.page];
   const rows=[{id:'',name:'全部分组'},...groupState.items];
   const selected=rows.find(g=>g.id===groupState.selected);
@@ -27,11 +30,13 @@ function renderGroupFilter(){
   const actions=$('#groupActions');actions.hidden=true;actions.innerHTML='';
 }
 function closeGroupPicker(restoreFocus=false){
-  const picker=$('#groupFilter details');
-  if(picker?.open){picker.open=false;if(restoreFocus)picker.querySelector('summary').focus()}
+  const picker=$('.group-picker[open]');
+  if(!picker)return false;
+  picker.open=false;if(restoreFocus)picker.querySelector('summary').focus();
+  return true;
 }
-document.addEventListener('click',e=>{if(!e.target.closest('#groupFilter'))closeGroupPicker()});
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('#groupFilter details')?.open){e.preventDefault();closeGroupPicker(true)}});
+document.addEventListener('click',e=>{if(!e.target.closest('.group-picker'))closeGroupPicker()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&closeGroupPicker(true))e.preventDefault()});
 
 async function selectGroup(id){
   if(state.page==='mcps'){if(mcpView.busy)return false;document.querySelector('#mcpDialog')?.close();mcpView.version++}
@@ -39,7 +44,7 @@ async function selectGroup(id){
   if(state.page==='sops'&&!confirmDiscard()){closeGroupPicker(true);return false}
   closeGroupPicker(true);
   groupState.selected=id;state.sop.draft=null;state.sop.baseline='';state.sop.selectedNodeId=null;
-  runCatalogFilters.page=0;runCatalogRequest++;scheduleRenderVersion++;
+  runCatalogFilters.page=0;runCatalogRequest++;
   const url=new URL(location.href);if(id)url.searchParams.set('groupId',id);else url.searchParams.delete('groupId');url.searchParams.delete('runPage');history.replaceState(null,'',url);
   await render();return true;
 }

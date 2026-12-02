@@ -34,7 +34,6 @@ public class TaskScheduleStore {
 
   private record Rule(
       String id,
-      String name,
       String taskId,
       String mode,
       String time,
@@ -51,7 +50,6 @@ public class TaskScheduleStore {
         (rs, n) ->
             new Rule(
                 rs.getString("id"),
-                rs.getString("name"),
                 rs.getString("task_definition_id"),
                 rs.getString("mode"),
                 rs.getString("daily_time"),
@@ -74,48 +72,59 @@ public class TaskScheduleStore {
     GroupService.validateFilter(groupId);
     String filter = "";
     Object[] args = new Object[0];
-    if ("unassigned".equals(groupId))
-      filter =
-          "WHERE task_definition_id IN (SELECT id FROM codex_sop_task_definitions WHERE group_id IS NULL) ";
+    if ("unassigned".equals(groupId)) filter = "WHERE t.group_id IS NULL ";
     else if (groupId != null && !groupId.isEmpty()) {
-      filter =
-          "WHERE task_definition_id IN (SELECT id FROM codex_sop_task_definitions WHERE group_id=?) ";
+      filter = "WHERE t.group_id=? ";
       args = new Object[] {groupId};
     }
     String q = query.trim().toLowerCase(Locale.ROOT);
-    return rules(filter + "ORDER BY name, id", args).stream()
-        .filter(r -> r.name().toLowerCase(Locale.ROOT).contains(q))
-        .map(this::view)
+    var rows = views(filter + "ORDER BY r.name, r.id", args);
+    if (q.isEmpty()) return rows;
+    return rows.stream()
+        .filter(row -> ((String) row.get("name")).toLowerCase(Locale.ROOT).contains(q))
         .toList();
   }
 
-  private Map<String, Object> view(Rule r) {
-    TaskDefinitionEntity task = tasks.findById(r.taskId()).orElseThrow();
-    boolean available =
-        task.groupId != null
-            && task.groupId.equals(task.sop.groupId)
-            && !task.deleted
-            && task.enabled
-            && !task.sop.deleted
-            && task.sop.enabled;
-    Map<String, Object> v = new LinkedHashMap<>();
-    v.put("waitingResources", r.resourcePending());
-    v.put("id", r.id());
-    v.put("groupId", task.groupId);
-    v.put("name", r.name());
-    v.put("taskDefinitionId", r.taskId());
-    v.put("taskName", task.name);
-    v.put("sopId", task.sop.id);
-    v.put("sopName", task.sop.name);
-    v.put("mode", r.mode());
-    v.put("dailyTime", r.time());
-    v.put("intervalMinutes", r.minutes());
-    v.put("enabled", r.enabled());
-    v.put("available", available);
-    v.put(
-        "nextScheduleAt",
-        r.enabled() && available && r.next() != null ? r.next().toString() : null);
-    return v;
+  private List<Map<String, Object>> views(String suffix, Object... args) {
+    // JDBC 读取前同步同一事务中刚归组的任务和 SOP。
+    tasks.flush();
+    return jdbc.query(
+        """
+        SELECT r.id, r.name, r.mode, r.daily_time, r.interval_minutes, r.enabled, r.next_at,
+               r.resource_pending, t.id AS task_id, t.name AS task_name, t.group_id,
+               s.id AS sop_id, s.name AS sop_name, s.group_id AS sop_group_id,
+               (t.enabled AND NOT t.deleted AND s.enabled AND NOT s.deleted) AS active
+        FROM codex_task_schedules r
+        JOIN codex_sop_task_definitions t ON t.id=r.task_definition_id
+        JOIN codex_sop_sops s ON s.id=t.sop_id
+        """
+            + suffix,
+        (rs, n) -> {
+          String groupId = rs.getString("group_id");
+          boolean enabled = rs.getBoolean("enabled");
+          boolean available =
+              groupId != null
+                  && groupId.equals(rs.getString("sop_group_id"))
+                  && rs.getBoolean("active");
+          Instant next = instant(rs.getTimestamp("next_at"));
+          Map<String, Object> row = new LinkedHashMap<>();
+          row.put("waitingResources", rs.getBoolean("resource_pending"));
+          row.put("id", rs.getString("id"));
+          row.put("groupId", groupId);
+          row.put("name", rs.getString("name"));
+          row.put("taskDefinitionId", rs.getString("task_id"));
+          row.put("taskName", rs.getString("task_name"));
+          row.put("sopId", rs.getString("sop_id"));
+          row.put("sopName", rs.getString("sop_name"));
+          row.put("mode", rs.getString("mode"));
+          row.put("dailyTime", rs.getString("daily_time"));
+          row.put("intervalMinutes", rs.getObject("interval_minutes"));
+          row.put("enabled", enabled);
+          row.put("available", available);
+          row.put("nextScheduleAt", enabled && available && next != null ? next.toString() : null);
+          return row;
+        },
+        args);
   }
 
   @Transactional
@@ -184,7 +193,7 @@ public class TaskScheduleStore {
       jdbc.update(
           "UPDATE codex_task_schedules SET resource_pending=FALSE,dispatch_pending=FALSE,dispatch_token=NULL,dispatch_expires_at=NULL WHERE id=?",
           key);
-    return view(required(key));
+    return views("WHERE r.id=?", key).get(0);
   }
 
   private Rule required(String id) {

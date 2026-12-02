@@ -485,8 +485,8 @@ class OfficialDingTalkTransport implements DingTalkTransport {
     Object displayName = parameters.remove("_atDisplayName");
     boolean emptyReminder = Boolean.TRUE.equals(parameters.remove("_emptyReminder"));
     parameters.remove("_sendBefore");
-    String name = displayName == null ? "开发人" : String.valueOf(displayName);
-    if (name.isBlank()) name = "开发人";
+    String name = displayName == null ? "通知对象" : String.valueOf(displayName);
+    if (name.isBlank()) name = "通知对象";
     // 卡片内 @ 必须同时提供 cardAtUserIds 和 Markdown 的 atId 标签。
     // 在脱敏后的正文之外添加平台标记，账号只取冻结的钉钉人员，不取 Jira 账号。
     parameters.put(

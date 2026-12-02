@@ -2,8 +2,9 @@ import json
 import unittest
 import uuid
 from tests.test_workflow_documents import DocumentStoreTests
+from tests.test_workflow_store import serial_workflow
 from workflow_document_chat import bind, accept, read
-from workflow_resources import release_if_stopped
+from workflow_resources import can_start_document_chat, claimed, release_if_stopped
 
 
 class DocumentChatTests(unittest.TestCase):
@@ -19,6 +20,11 @@ class DocumentChatTests(unittest.TestCase):
             db.execute("UPDATE workflow_execution_guards SET stopped=1")
             release_if_stopped(db,'serial-demo')
         return doc
+
+    def start_other_workflow(self):
+        self.store.create_workflow({**serial_workflow(), 'workflowId': 'other'})
+        self.assertEqual(self.store.claim_next_workflow('local')['workflowId'], 'other')
+        self.store.prepare_node_dispatch('other', 'a')
 
     def test_original_binding_and_idempotent_message(self):
         doc=self.ready()
@@ -65,6 +71,12 @@ class DocumentChatTests(unittest.TestCase):
         doc=self.ready()
         body={'messageId':str(uuid.uuid4()),'text':'修改后重新上传'}
         message,target=accept(self.store,'serial-demo',doc,body)
+        self.assertNotIn(target['agentId'], self.store.machine_claims())
+        with self.store._connect() as db:
+            self.assertTrue(claimed(db, target['agentId']))  # 安装及机器配置仍互斥。
+            self.assertFalse(can_start_document_chat(db, target['agentId']))
+        self.start_other_workflow()
+        other_claims = self.store.machine_claims()
         async def execute():
             done=asyncio.Event();done.set()
             snapshot={'status':'completed','execution_stopped':True,'job_id':'revision-job','thread_id':'original','turn_id':'revision-turn'}
@@ -77,6 +89,8 @@ class DocumentChatTests(unittest.TestCase):
             kwargs=orchestrator.dispatch.call_args.kwargs
             self.assertEqual(kwargs['thread_id'],'original')
             self.assertEqual(kwargs['agent_id'],target['agentId'])
+            self.assertEqual(kwargs['permission_profile'], target['permissionProfile'])
+            self.assertEqual(kwargs['write'], target['write'])
             self.assertIn(body['text'],kwargs['prompt'])
             client.__aexit__.assert_awaited_once()
         asyncio.run(execute())
@@ -84,11 +98,57 @@ class DocumentChatTests(unittest.TestCase):
         view=read(self.store,'serial-demo',doc)
         self.assertFalse(view['busy'])
         self.assertEqual(view['messages'][0]['reply'],'已完成修改')
-        self.assertEqual(self.store.machine_claims(),{})
+        self.assertEqual(self.store.machine_claims(), other_claims)
+        self.assertEqual(other_claims[target['agentId']]['workflowId'], 'other')
+
+    def test_unconfirmed_chat_allows_current_owner_to_finish_and_then_requires_review(self):
+        from workflow_document_chat import update
+        doc = self.ready()
+        self.start_other_workflow()
+        body = {'messageId': str(uuid.uuid4()), 'text': '修改并上传'}
+        message_id, target = accept(self.store, 'serial-demo', doc, body)
+        agent = target['agentId']
+        update(self.store, 'serial-demo', message_id, state='uncertain')
+        self.assertEqual(self.store.machine_claims()[agent]['workflowId'], 'other')
+        self.store.sync_node_job('other', 'a', {'status': 'completed'})
+        self.store.prepare_node_dispatch('other', 'b')
+        self.store.sync_node_job('other', 'b', {'status': 'completed'})
+        self.store.cancel_workflow('other')
+        review = self.store.machine_claims()[agent]
+        self.assertEqual(review['workflowId'], 'serial-demo')
+        self.assertTrue(review['stopConfirmationRequired'])
+        self.store.create_workflow({**serial_workflow(), 'workflowId': 'next'})
+        self.assertIsNone(self.store.claim_next_workflow('local'))
+        self.store.confirm_machine_restarted(agent, {
+            'workflowId': 'serial-demo', 'acquiredAt': review['acquiredAt'], 'confirmation': 'machine_restarted',
+        })
+        self.assertFalse(read(self.store, 'serial-demo', doc)['busy'])
+        self.assertEqual(self.store.claim_next_workflow('local')['workflowId'], 'next')
+
+    def test_legacy_exclusive_document_claim_survives_upgrade_until_stopped(self):
+        from workflow_document_chat import update
+        from workflow_store import WorkflowStore, utc_now
+        doc = self.ready()
+        message_id, target = accept(self.store, 'serial-demo', doc, {'messageId': str(uuid.uuid4()), 'text': '上传'})
+        with self.store._connect() as db:
+            db.execute("INSERT INTO workflow_machine_claims VALUES(?, ?, ?, 'occupied')",
+                       (target['agentId'], 'serial-demo', utc_now()))
+        update(self.store, 'serial-demo', message_id, state='uncertain')
+        store = WorkflowStore(self.store.path)
+        store.reconcile_machine_claims()
+        resources = store.get_workflow('serial-demo')['resources']
+        self.assertEqual(resources['state'], 'review')
+        self.assertEqual(len(resources['machines']), 1)
+        claim = store.machine_claims()[target['agentId']]
+        store.confirm_machine_restarted(target['agentId'], {
+            'workflowId': 'serial-demo', 'acquiredAt': claim['acquiredAt'], 'confirmation': 'machine_restarted',
+        })
+        self.assertEqual(store.machine_claims(), {})
 
     def test_attachment_identity_scope_and_versions(self):
         from workflow_document_chat import snapshot_version
         doc = self.ready()
+        self.start_other_workflow()
         with self.store._connect() as db:
             self.assertEqual(snapshot_version(db, 'serial-demo', doc), 1)
             self.assertIsNone(snapshot_version(db, 'serial-demo', doc))

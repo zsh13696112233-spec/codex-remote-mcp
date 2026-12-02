@@ -193,23 +193,24 @@ def _manually_cancelled(db, workflow_id):
     return any(json.loads(zlib.decompress(e['payload_zlib']) if e['payload_zlib'] else e['payload_json']).get('reason') in ('user_requested', 'chat_control') for e in events)
 
 
+def flow_status(db, workflow_id, status, termination_json):
+    if status not in ("completed", "failed", "cancelled"):
+        return None
+    outcome = json.loads(termination_json or "{}").get("outcome")
+    if outcome == "no_task":
+        return "no_task"
+    if status == "cancelled":
+        return "cancelled" if _manually_cancelled(db, workflow_id) else "blocked"
+    return "passed" if status == "completed" and not outcome else "blocked"
+
+
 def execution_result(db, workflow_id):
     """流程完成与提交分类独立；保留旧交付分类供历史接口兼容。"""
     result = _delivery_result(db, workflow_id)
     if result is None:
         return None
     row = db.execute("SELECT status,termination_json FROM workflows WHERE workflow_id=?", (workflow_id,)).fetchone()
-    termination = json.loads(row["termination_json"] or "{}")
-    flow = None
-    if row["status"] in ("completed", "failed", "cancelled"):
-        if termination.get("outcome") == "no_task":
-            flow = "no_task"
-        elif row["status"] == "cancelled":
-            flow = "cancelled" if _manually_cancelled(db, workflow_id) else "blocked"
-        elif row["status"] == "completed" and not termination.get("outcome"):
-            flow = "passed"
-        else:
-            flow = "blocked"
+    flow = flow_status(db, workflow_id, row['status'], row['termination_json'])
     submission = {"fully_submitted": "full", "limited_submitted": "limited",
                   "completed_no_submission": "none"}.get(result["status"], "unknown")
     if result['status'] == 'rework_required' and result.get('source') == 'manual_review' and not result['commits']:
@@ -392,7 +393,12 @@ class JiraStore:
                 if selected:
                     db.execute("UPDATE jira_pool_items SET state='consumed' WHERE server_key=? AND issue_key=? AND state='pending'", (server, selected))
                     db.execute("UPDATE workflow_jira_runs SET state='claimed',server_key=?,account_alias=?,credential_fingerprint=?,issue_key=?,claimed_at=? WHERE workflow_id=?", (server, account, fingerprint, selected, now, workflow_id))
-                    db.execute("UPDATE workflows SET jira_context_json=? WHERE workflow_id=?", (json.dumps({"issueKey": selected, "developerStatus": "not_applicable", "developerName": ""}), workflow_id))
+                    people = (binding or {}).get("people") or {}
+                    names = people.get("developers", [])
+                    context = {"issueKey": selected,
+                               "developerStatus": "multiple" if len(names) > 1 else people.get("developerStatus", "not_applicable"),
+                               "developerName": "、".join(names)[:160]}
+                    db.execute("UPDATE workflows SET jira_context_json=? WHERE workflow_id=?", (json.dumps(context, ensure_ascii=False), workflow_id))
                 else:
                     db.execute("UPDATE workflow_jira_runs SET state='no_task',server_key=?,account_alias=? WHERE workflow_id=?", (server, account, workflow_id))
                     termination = {"outcome": "no_task", "reason": "本次查询没有可领取的 Jira 工单。", "nodeId": None,

@@ -11,6 +11,15 @@ interface DingTalkTargetRepository extends JpaRepository<DingTalkTargetEntity, S
   List<DingTalkTargetEntity> findByClientIdAndDeletedFalseOrderByTargetTypeAscDisplayNameAsc(
       String clientId);
 
+  @Query(
+      """
+      select t from DingTalkTargetEntity t left join fetch t.departments
+      where t.clientId = :client and t.deleted = false and (:type is null or t.targetType = :type)
+      order by t.targetType, t.displayName, t.id
+      """)
+  List<DingTalkTargetEntity> listWithDepartments(
+      @Param("client") String clientId, @Param("type") String type);
+
   Optional<DingTalkTargetEntity> findByClientIdAndTargetTypeAndExternalId(
       String clientId, String targetType, String externalId);
 

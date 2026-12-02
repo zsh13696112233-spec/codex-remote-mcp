@@ -2,7 +2,6 @@ package com.codexflow.configcenter.domain;
 
 import java.sql.Timestamp;
 import java.time.Instant;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -12,7 +11,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 
-/** 开发人通知独立事务记录；不占用任务运行槽，不依赖聊天绑定。 */
+/** 结束通知独立事务记录；不占用任务运行槽，不依赖聊天绑定。 */
 @Service
 public class BlockedNotificationStore {
   private final JdbcTemplate db;
@@ -56,14 +55,14 @@ public class BlockedNotificationStore {
     if (id == null || id.isBlank()) return json.nullNode();
     // 群停用不阻断业务启动；冻结原身份，投递前再检查可用性并记录无法通知。
     var group = targets.findById(id).orElseThrow(() -> new IllegalArgumentException("通知群不存在。"));
-    if (!"GROUP".equals(group.targetType)) throw new IllegalArgumentException("开发人通知只能选择群聊。");
+    if (!"GROUP".equals(group.targetType)) throw new IllegalArgumentException("结束通知只能选择群聊。");
     return snapshot(group);
   }
 
   @Transactional(readOnly = true)
   public ObjectNode target(String id, String type) {
     var target = targets.findById(id).orElseThrow(() -> new IllegalArgumentException("通知对象不存在。"));
-    // 开发人通知不受人员的普通通知启用开关控制；群聊仍须启用。
+    // 结束通知不受人员的普通通知启用开关控制；群聊仍须启用。
     if (!type.equals(target.targetType)
         || target.deleted
         || !target.available
@@ -83,16 +82,17 @@ public class BlockedNotificationStore {
   @Transactional(readOnly = true)
   public JsonNode resolvePerson(String clientId, String displayName) {
     String name = displayName.strip();
-    if (name.isEmpty()) throw new IllegalArgumentException("Jira 开发人姓名为空，无法通知。");
+    if (name.isEmpty()) throw new IllegalArgumentException("结束通知对象姓名为空，无法通知。");
     // Java 精确比较避免 MySQL 默认排序规则把大小写或不同字符视为同名。
-    return targets
-        .findByClientIdAndDeletedFalseOrderByTargetTypeAscDisplayNameAsc(clientId)
-        .stream()
-        .filter(person -> "PERSON".equals(person.targetType) && person.available)
-        .filter(person -> name.equals(person.displayName.strip()))
-        .min(Comparator.comparing(person -> person.id))
-        .map(this::snapshot)
-        .orElseThrow(() -> new IllegalArgumentException("未找到同名且通讯录可用的钉钉人员，无法通知。"));
+    var matches =
+        targets.findByClientIdAndDeletedFalseOrderByTargetTypeAscDisplayNameAsc(clientId).stream()
+            .filter(person -> "PERSON".equals(person.targetType) && person.available)
+            .filter(person -> name.equals(person.displayName.strip()))
+            .limit(2)
+            .toList();
+    if (matches.isEmpty()) throw new IllegalArgumentException("未找到同名且通讯录可用的钉钉人员，无法通知。");
+    if (matches.size() > 1) throw new IllegalArgumentException("钉钉通讯录中存在同名人员，无法唯一匹配通知对象。");
+    return snapshot(matches.get(0));
   }
 
   @Transactional(readOnly = true)
@@ -172,7 +172,7 @@ public class BlockedNotificationStore {
   @Transactional(readOnly = true)
   public Map<String, Object> view(String id) {
     var notice = read(id);
-    if (notice == null) return Map.of("state", "not_enabled", "reason", "未启用开发人通知");
+    if (notice == null) return Map.of("state", "not_enabled", "reason", "未启用结束通知");
     return Map.of(
         "state", notice.state(), "reason", notice.reason(), "attempts", notice.attempts());
   }

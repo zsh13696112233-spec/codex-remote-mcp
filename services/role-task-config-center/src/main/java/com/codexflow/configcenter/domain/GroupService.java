@@ -1,7 +1,9 @@
 package com.codexflow.configcenter.domain;
 
 import com.codexflow.configcenter.client.GatewayClient;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -97,6 +99,30 @@ public class GroupService {
     return result;
   }
 
+  public ObjectNode scheduleGroups() {
+    var directory = gateway.get("/agent-groups").path("groups");
+    Map<String, Long> counts = new HashMap<>();
+    jdbc.query(
+        """
+        SELECT t.group_id, COUNT(*) AS rule_count
+        FROM codex_task_schedules s JOIN codex_sop_task_definitions t ON t.id=s.task_definition_id
+        WHERE t.deleted=FALSE AND t.group_id IS NOT NULL GROUP BY t.group_id
+        """,
+        rs -> {
+          counts.put(rs.getString("group_id"), rs.getLong("rule_count"));
+        });
+    ObjectNode result = JsonNodeFactory.instance.objectNode();
+    var rows = result.putArray("groups");
+    for (JsonNode group : directory) {
+      String id = group.path("id").asText();
+      rows.addObject()
+          .put("id", id)
+          .put("name", group.path("name").asText())
+          .put("scheduleCount", counts.getOrDefault(id, 0L).longValue());
+    }
+    return result;
+  }
+
   private void counts(ObjectNode row, String id) {
     String predicate = id == null ? " IS NULL" : " = ?";
     Object[] args = id == null ? new Object[0] : new Object[] {id};
@@ -142,6 +168,17 @@ public class GroupService {
             id)
         > 0) throw new ConflictFailure("分组仍有未结束运行，请结束后再删除。");
     return gateway.delete("/agent-groups/" + id);
+  }
+
+  void requireDebugExecutor(String groupId, String id) {
+    for (JsonNode machine : gateway.get("/agents").path("agents")) {
+      if (id.equals(machine.path("agentId").asText())
+          && groupId.equals(machine.path("groupId").asText())
+          && machine.path("debugMode").asBoolean()
+          && machine.path("enabled").asBoolean()
+          && "passed".equals(machine.path("testStatus").asText())) return;
+    }
+    throw new ConflictFailure("请选择本组已启用、检测通过的调试执行机。");
   }
 
   public void validateMachines(String groupId, String supervisor, List<String> executors) {

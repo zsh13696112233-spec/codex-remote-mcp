@@ -1,10 +1,13 @@
 package com.codexflow.configcenter.domain;
 
+import com.codexflow.configcenter.dto.RoleSummary;
 import java.util.List;
 import org.springframework.data.jpa.repository.JpaRepository;
 
 /** 角色实体的 Spring Data JPA 数据访问接口。 */
 interface RoleRepository extends JpaRepository<RoleEntity, String> {
+
+  List<RoleSummary> findByDeletedFalseOrderByCreatedAtDesc();
 
   List<RoleEntity> findByDeletedFalseAndGroupIdAndNameContainingIgnoreCaseOrderByCreatedAtDesc(
       String groupId, String query);

@@ -29,6 +29,18 @@ def initialize(db: sqlite3.Connection) -> None:
             agent_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL,
             acquired_at TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('occupied','review'))
         );
+        CREATE INDEX IF NOT EXISTS document_chat_active ON document_chat_messages(workflow_id, message_id)
+            WHERE state IN ('running','uncertain');
+        CREATE VIEW IF NOT EXISTS machine_execution_usage AS
+            SELECT agent_id, workflow_id, acquired_at, state, 'workflow' AS kind FROM workflow_machine_claims
+            UNION ALL
+            SELECT g.agent_id, m.workflow_id, m.created_at,
+                   CASE m.state WHEN 'running' THEN 'occupied' ELSE 'review' END, 'document'
+            FROM document_chat_messages m JOIN workflow_execution_guards g
+              ON g.workflow_id=m.workflow_id AND g.execution_key='document:' || m.message_id
+            WHERE m.state IN ('running','uncertain') AND (m.state='running' OR g.stopped=0)
+              AND NOT EXISTS (SELECT 1 FROM workflow_machine_claims c
+                              WHERE c.agent_id=g.agent_id AND c.workflow_id=g.workflow_id);
     """)
 
 
@@ -58,10 +70,22 @@ def protect_existing_executions(db: sqlite3.Connection) -> None:
 
 # 保留旧检查/采集占用：移除入口不代表远程命令已停止。
 def claimed(db: sqlite3.Connection, agent_id: str, workflow_id: str | None = None) -> bool:
+    """维护需要整台机器空闲；待核实沟通阻止新任务领取，已持有机器的任务仍可收尾。"""
     return db.execute("SELECT 1 FROM machine_check_claims WHERE agent_id=?", (agent_id,)).fetchone() is not None or db.execute(
-        "SELECT 1 FROM workflow_machine_claims WHERE agent_id=? AND workflow_id IS NOT ?",
-        (agent_id, workflow_id),
+        """SELECT 1 FROM machine_execution_usage WHERE agent_id=:agent AND workflow_id IS NOT :owner
+           AND (kind='workflow' OR :owner IS NULL OR (state='review' AND NOT EXISTS (
+               SELECT 1 FROM workflow_machine_claims WHERE agent_id=:agent AND workflow_id=:owner)))""",
+        {"agent": agent_id, "owner": workflow_id},
     ).fetchone() is not None
+
+
+def can_start_document_chat(db: sqlite3.Connection, agent_id: str) -> bool:
+    """只与正常工作流共享机器，维护操作、其他沟通及待核实执行仍互斥。"""
+    conflict = db.execute("""SELECT 1 FROM machine_check_claims WHERE agent_id=?
+        UNION ALL SELECT 1 FROM machine_execution_usage u JOIN workflows w USING(workflow_id)
+        WHERE u.agent_id=? AND (u.kind='document' OR u.state='review'
+            OR w.status IN ('completed','failed','cancelled')) LIMIT 1""", (agent_id, agent_id)).fetchone()
+    return conflict is None and not installation_busy(db, agent_id)
 
 
 def installation_busy(db: sqlite3.Connection, agent_id: str) -> bool:
@@ -141,7 +165,8 @@ def release_if_stopped(db: sqlite3.Connection, workflow_id: str) -> bool:
 
 
 def snapshot(db: sqlite3.Connection, workflow_id: str) -> dict[str, Any]:
-    rows = db.execute("SELECT agent_id,state,acquired_at FROM workflow_machine_claims WHERE workflow_id=? ORDER BY agent_id",
+    rows = db.execute("""SELECT agent_id,state,acquired_at FROM machine_execution_usage
+                      WHERE workflow_id=? AND (kind='workflow' OR state='review') ORDER BY agent_id""",
                       (workflow_id,)).fetchall()
     return {"state": "review" if any(r["state"] == "review" for r in rows) else "occupied" if rows else "released",
             "machines": [{"agentId": r["agent_id"], "acquiredAt": r["acquired_at"]} for r in rows]}

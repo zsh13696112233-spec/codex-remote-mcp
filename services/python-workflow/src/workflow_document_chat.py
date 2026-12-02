@@ -1,4 +1,4 @@
-"""结束后的文档消息；恢复原会话，不恢复工作流。"""
+"""结束后的文档与步骤消息；恢复原会话，不恢复工作流。"""
 import asyncio
 import hashlib
 import json
@@ -64,20 +64,89 @@ def bind(db, workflow_id, node_id, node, snapshot, outcome):
         db.execute('UPDATE document_chat_origins SET target_json=? WHERE workflow_id=? AND document_id=?', (json.dumps(target),workflow_id,row['document_id']))
 
 
+# 文档编号由平台生成 UUID；步骤按不可变运行快照中的位置分隔消息和附件。
+def conversation_key(request):
+    if 'step_number' in request.path_params:
+        number = request.path_params['step_number']
+        if not 1 <= number <= 100:
+            raise ValueError('步骤编号无效。')
+        return 'step:' + str(number)
+    document_id = request.path_params['document_id']
+    if document_id.startswith('step:'):
+        raise ValueError('文档编号无效。')
+    return document_id
+
+
+STEP_ORIGINS = """
+    SELECT n.position, COALESCE(NULLIF(n.display_name,''), n.node_id) AS stepName,
+           n.agent_id AS agentId, COALESCE(n.thread_id,g.thread_id) AS threadId,
+           COALESCE(r.cwd,n.cwd) AS cwd, COALESCE(r.model,n.model) AS model,
+           n.write_enabled AS write, n.permission_profile AS permissionProfile,
+           n.timeout_sec AS timeoutSec, n.reasoning_effort AS reasoningEffort
+    FROM workflow_nodes n LEFT JOIN workflow_node_runtime r
+      ON r.workflow_id=n.workflow_id AND r.node_id=n.node_id AND r.attempt_number=n.attempt_count
+    LEFT JOIN workflow_execution_guards g
+      ON g.workflow_id=n.workflow_id AND g.execution_key='node:' || n.node_id
+      AND g.agent_id=n.agent_id AND g.job_id=n.job_id
+    WHERE n.workflow_id=?
+"""
+
+
+def original_execution_pending(db, workflow_id):
+    return db.execute("""SELECT 1 FROM workflow_execution_guards
+        WHERE workflow_id=? AND stopped=0 AND execution_key NOT LIKE 'document:%' LIMIT 1""",
+        (workflow_id,)).fetchone() is not None
+
+
+def resumable_steps(db, workflow_id, status):
+    if status not in TERMINAL or original_execution_pending(db, workflow_id):
+        return set()
+    return {row['position'] for row in db.execute(STEP_ORIGINS, (workflow_id,))
+            if row['threadId'] and row['cwd']}
+
+
+def chat_origin(db, workflow_id, key):
+    if key.startswith('step:'):
+        row = db.execute(STEP_ORIGINS + ' AND n.position=?',
+                         (workflow_id, int(key[5:]) - 1)).fetchone()
+        if row is None:
+            raise ValueError('找不到步骤。')
+        target = dict(row) if row['threadId'] and row['cwd'] else None
+        if target:
+            target['write'] = bool(target['write'])
+        unavailable = '此步骤没有可恢复的原会话记录。'
+    else:
+        row = db.execute("""SELECT o.target_json,d.removed FROM workflow_documents d
+            LEFT JOIN document_chat_origins o USING(workflow_id,document_id)
+            WHERE d.workflow_id=? AND d.document_id=?""", (workflow_id, key)).fetchone()
+        if row is None:
+            raise ValueError('找不到文档。')
+        target = json.loads(row[0]) if row[0] and not row['removed'] else None
+        unavailable = '此文档没有可恢复的原会话记录。'
+    status = db.execute('SELECT status FROM workflows WHERE workflow_id=?', (workflow_id,)).fetchone()[0]
+    if status not in TERMINAL:
+        return target, '任务结束后才可继续沟通。'
+    return target, '' if target else unavailable
+
+
 def read(store, workflow_id, document_id, after=0):
-    store.documents(workflow_id, document_id=document_id)
+    from workflow_resources import can_start_document_chat
+    if after < 0:
+        raise ValueError('消息游标不能小于零。')
     with store._connect() as db:
-        origin = db.execute('SELECT target_json FROM document_chat_origins WHERE workflow_id=? AND document_id=?', (workflow_id,document_id)).fetchone()
-        status = db.execute('SELECT status FROM workflows WHERE workflow_id=?', (workflow_id,)).fetchone()[0]
-        rows = db.execute('SELECT sequence,message_id AS messageId,text,state,reply,error,attachment_ids,version,created_at FROM document_chat_messages WHERE workflow_id=? AND document_id=? AND sequence>? ORDER BY sequence LIMIT 200', (workflow_id,document_id,after)).fetchall()
+        target, reason = chat_origin(db, workflow_id, document_id)
         db.execute("UPDATE document_chat_messages SET state='failed' WHERE workflow_id=? AND state='uncertain' AND EXISTS (SELECT 1 FROM workflow_execution_guards g WHERE g.workflow_id=document_chat_messages.workflow_id AND g.execution_key='document:' || document_chat_messages.message_id AND g.stopped=1)", (workflow_id,))
-        busy = db.execute("SELECT 1 FROM document_chat_messages WHERE workflow_id=? AND state IN ('running','uncertain')", (workflow_id,)).fetchone()
-        reason = '任务结束后才可继续沟通。' if status not in TERMINAL else '此文档没有可恢复的原会话记录。' if not origin or not origin[0] else ''
-        return dict(available=not reason, reason=reason, busy=bool(busy), messages=[{**dict(r), 'attachmentIds': json.loads(r['attachment_ids'])} for r in rows])
+        if not reason and original_execution_pending(db, workflow_id):
+            reason = '原任务执行尚未确认停止。'
+        rows = db.execute('SELECT sequence,message_id AS messageId,text,state,reply,error,attachment_ids,version,created_at FROM document_chat_messages WHERE workflow_id=? AND document_id=? AND sequence>? ORDER BY sequence LIMIT 200', (workflow_id,document_id,after)).fetchall()
+        busy = bool(target and not can_start_document_chat(db, target['agentId']))
+        return dict(available=not reason, reason=reason, busy=busy,
+                    stepName=(target or {}).get('stepName'),
+                    messages=[{**dict(r), 'attachmentIds': json.loads(r['attachment_ids'])} for r in rows])
 
 
 def accept(store, workflow_id, document_id, body):
-    from workflow_resources import acquire, prepare_execution
+    from workflow_resources import can_start_document_chat, prepare_execution
     from workflow_store import utc_now
     if not isinstance(body, dict) or not {'messageId','text'} <= set(body) or set(body) - {'messageId','text','attachmentIds'}:
         raise ValueError('消息字段无效。')
@@ -97,24 +166,22 @@ def accept(store, workflow_id, document_id, body):
             if old['document_id'] != document_id or old['text'] != text or json.loads(old['attachment_ids']) != ids:
                 raise ValueError('同一消息编号不能用于不同内容。')
             return message_id, None
-        row = db.execute('SELECT o.target_json,w.status FROM document_chat_origins o JOIN workflows w USING(workflow_id) JOIN workflow_documents d USING(workflow_id,document_id) WHERE o.workflow_id=? AND o.document_id=? AND d.removed=0', (workflow_id,document_id)).fetchone()
-        if not row or not row[0] or row[1] not in TERMINAL:
-            raise ValueError('此文档当前不支持继续沟通。')
+        target, reason = chat_origin(db, workflow_id, document_id)
+        if reason:
+            raise ValueError(reason)
+        if original_execution_pending(db, workflow_id):
+            raise RuntimeError('原任务执行尚未确认停止。')
         files = attachment_rows(db, workflow_id, document_id, ids)
         if sum(len(bytes(f['content']).decode('utf-8-sig')) for f in files if f['media_type']=='text/plain') > 40000 or sum(len(f['content']) for f in files if f['media_type']!='text/plain') > 20000000:
             raise ValueError('附件超过本条消息容量限制。')
-        target = json.loads(row[0])
         target['attachmentIds'] = ids
-        if db.execute("SELECT 1 FROM document_chat_messages WHERE workflow_id=? AND state IN ('running','uncertain')", (workflow_id,)).fetchone():
-            raise RuntimeError('此前沟通尚未确认结束，请稍后查看。')
-        if db.execute('SELECT 1 FROM workflow_execution_guards WHERE workflow_id=? AND stopped=0', (workflow_id,)).fetchone():
-            raise RuntimeError('原任务执行尚未确认停止。')
-        if not acquire(db, workflow_id, [target['agentId']], utc_now()):
-            raise RuntimeError('原执行机正在处理其他任务，请稍后重试。')
+        if not can_start_document_chat(db, target['agentId']):
+            raise RuntimeError('原执行机暂时无法开始本轮沟通，请稍后重试。')
         prepare_execution(db, workflow_id, 'document:'+message_id, target['agentId'])
         db.execute("INSERT INTO document_chat_messages(workflow_id,document_id,message_id,text,state) VALUES(?,?,?,?,'running')", (workflow_id,document_id,message_id,text))
         db.execute('UPDATE document_chat_messages SET attachment_ids=?,created_at=? WHERE workflow_id=? AND message_id=?',(json.dumps(ids),utc_now(),workflow_id,message_id))
-        snapshot_version(db,workflow_id,document_id)
+        if not document_id.startswith('step:'):
+            snapshot_version(db,workflow_id,document_id)
         return message_id, target
 
 
@@ -123,22 +190,60 @@ def update(store, workflow_id, message_id, **values):
         db.execute('UPDATE document_chat_messages SET '+','.join(k+'=?' for k in values)+' WHERE workflow_id=? AND message_id=?', (*values.values(),workflow_id,message_id))
 
 
+def save_chat_document(db, workflow_id, document_id, message_id, target, descriptor, captured):
+    from workflow_documents import path_for
+    from workflow_store import utc_now
+
+    if captured.get('error'):
+        db.execute("""UPDATE workflow_documents SET error=?,updated_at=?,revision=revision+1
+            WHERE workflow_id=? AND document_id=?""",
+            (captured['error'], utc_now(), workflow_id, document_id))
+        return
+    old = db.execute('SELECT content,name,format FROM workflow_documents WHERE workflow_id=? AND document_id=?',
+                     (workflow_id, document_id)).fetchone()
+    if (old['content'], old['name'], old['format']) != (captured['content'], descriptor['name'], captured['format']):
+        content = captured['content']
+        db.execute("""UPDATE workflow_documents SET content=?,format=?,checksum=?,updated_at=?,revision=revision+1
+            WHERE workflow_id=? AND document_id=?""",
+            (content, captured['format'], hashlib.sha256(content.encode()).hexdigest(), utc_now(), workflow_id, document_id))
+    path, _ = path_for(target['cwd'], descriptor['path'])
+    target.update(path=str(path), name=descriptor['name'])
+    db.execute('UPDATE document_chat_origins SET target_json=? WHERE workflow_id=? AND document_id=?',
+               (json.dumps(target), workflow_id, document_id))
+    db.execute('UPDATE workflow_documents SET name=?,error=NULL WHERE workflow_id=? AND document_id=?',
+               (target['name'], workflow_id, document_id))
+    version = snapshot_version(db, workflow_id, document_id)
+    if version:
+        db.execute('UPDATE document_chat_messages SET version=? WHERE workflow_id=? AND message_id=?',
+                   (version, workflow_id, message_id))
+
+
 async def run(gateway, workflow_id, document_id, message_id, text, target):
     from workflow_documents import collect
-    from workflow_store import utc_now
     orchestrator = gateway.assistant_orchestrator
     job = None
     try:
         agent = orchestrator.get_agent(target['agentId'])
-        prompt = ('当前是已结束任务的文档后续沟通，不重新执行 SOP，不操作平台流程。'
-                  '沿用原上下文及工具能力，按用户本条要求工作，包括明确要求的修改和重新上传。'
-                  '先读取本地实际文档；文件找不到时说明，不自动从远程恢复。'
-                  '只回答问题时不要修改。平台不管理上传，请如实说明执行结果。'
-                  '不要输出凭据、执行机地址或内部会话编号。'
-                  '最终返回 text（正式答复）及 document（修改后的当前文档 name/path，未修改时为 null）。'
-                  '\n当前文档：'+target['name']+'\n本地文件：'+target['path']+'\n用户：'+text)
-        with gateway.store._connect() as db:
-            files = attachment_rows(db,workflow_id,document_id,target.get('attachmentIds',[]))
+        if document_id.startswith('step:'):
+            prompt = ('当前是已结束任务的步骤后续沟通。沿用本步骤的上下文，直接回答用户。'
+                      '只在用户明确要求时修改产物，不重新执行流程或修改原任务结论。'
+                      '不要输出凭据、执行机地址或内部会话编号。最终通过 text 返回正式答复。'
+                      '\n当前步骤：' + target['stepName'] + '\n用户：' + text)
+            schema = {'type': 'object', 'additionalProperties': False, 'required': ['text'],
+                      'properties': {'text': SCHEMA['properties']['text']}}
+        else:
+            prompt = ('当前是已结束任务的文档后续沟通，不重新执行 SOP，不操作平台流程。'
+                      '沿用原上下文及工具能力，按用户本条要求工作，包括明确要求的修改和重新上传。'
+                      '先读取本地实际文档；文件找不到时说明，不自动从远程恢复。'
+                      '只回答问题时不要修改。平台不管理上传，请如实说明执行结果。'
+                      '不要输出凭据、执行机地址或内部会话编号。'
+                      '最终返回 text（正式答复）及 document（修改后的当前文档 name/path，未修改时为 null）。'
+                      '\n当前文档：'+target['name']+'\n本地文件：'+target['path']+'\n用户：'+text)
+            schema = SCHEMA
+        def load_files():
+            with gateway.store._connect() as db:
+                return attachment_rows(db, workflow_id, document_id, target['attachmentIds'])
+        files = await db_call(load_files) if target['attachmentIds'] else []
         images = []
         for f in files:
             if f['media_type']=='text/plain':
@@ -148,7 +253,7 @@ async def run(gateway, workflow_id, document_id, message_id, text, target):
         job = await orchestrator.dispatch(agent_id=target['agentId'], thread_id=target['threadId'],
             cwd=None if target['cwd']==agent.cwd and not agent.allow_cwd_override else target['cwd'],
             model=target['model'], write=target['write'], permission_profile=target['permissionProfile'],
-            timeout_sec=target['timeoutSec'], reasoning_effort=target.get('reasoningEffort'), prompt=prompt, output_schema=SCHEMA, input_images=images)
+            timeout_sec=target['timeoutSec'], reasoning_effort=target.get('reasoningEffort'), prompt=prompt, output_schema=schema, input_images=images)
         while not job.completed.is_set():
             await db_call(update,gateway.store,workflow_id,message_id,job_id=job.job_id,turn_id=job.turn_id)
             await db_call(gateway.store.observe_resource_execution,workflow_id,'document:'+message_id,job.snapshot())
@@ -161,38 +266,22 @@ async def run(gateway, workflow_id, document_id, message_id, text, target):
         if job.status != 'completed':
             raise RuntimeError('本次执行未成功，请核对执行情况。')
         decision = json.loads(job.response or '')
-        if not isinstance(decision,dict) or set(decision)!={'text','document'} or not isinstance(decision['text'],str) or not decision['text'].strip() or len(decision['text'])>20000:
+        if not isinstance(decision,dict) or set(decision)!=set(schema['required']) or not isinstance(decision['text'],str) or not decision['text'].strip() or len(decision['text'])>20000:
             raise ValueError('执行者回复格式无效。')
         captured = None
-        if decision['document'] is not None:
+        if decision.get('document') is not None:
             async with orchestrator._client_factory(agent.url,token=orchestrator._resolve_agent_token(agent)) as client:
                 captured = await collect(client,target['cwd'],decision['document'],[agent.token_file])
         def finish():
             with gateway.store._connect() as db:
                 db.execute('BEGIN IMMEDIATE')
-                old = db.execute('SELECT content,name,format FROM workflow_documents WHERE workflow_id=? AND document_id=?',(workflow_id,document_id)).fetchone()
-                if captured is None:
-                    pass
-                elif captured.get('error'):
-                    db.execute('UPDATE workflow_documents SET error=?,updated_at=?,revision=revision+1 WHERE workflow_id=? AND document_id=?',(captured['error'],utc_now(),workflow_id,document_id))
-                elif old['content'] != captured['content'] or old['name'] != decision['document']['name'] or old['format'] != captured['format']:
-                    content=captured['content']
-                    db.execute('UPDATE workflow_documents SET content=?,format=?,checksum=?,error=NULL,updated_at=?,revision=revision+1 WHERE workflow_id=? AND document_id=?',(content,captured['format'],hashlib.sha256(content.encode()).hexdigest(),utc_now(),workflow_id,document_id))
-                if captured is not None and not captured.get('error'):
-                    from workflow_documents import path_for
-                    path,_=path_for(target['cwd'],decision['document']['path'])
-                    target.update(path=str(path),name=decision['document']['name'])
-                    db.execute('UPDATE document_chat_origins SET target_json=? WHERE workflow_id=? AND document_id=?',(json.dumps(target),workflow_id,document_id))
-                    db.execute('UPDATE workflow_documents SET name=?,error=NULL WHERE workflow_id=? AND document_id=?',(target['name'],workflow_id,document_id))
-                if captured is not None and not captured.get('error'):
-                    version = snapshot_version(db,workflow_id,document_id)
-                    if version:
-                        db.execute('UPDATE document_chat_messages SET version=? WHERE workflow_id=? AND message_id=?',(version,workflow_id,message_id))
+                if captured is not None:
+                    save_chat_document(db, workflow_id, document_id, message_id, target, decision['document'], captured)
                 db.execute("UPDATE document_chat_messages SET state='completed',reply=?,job_id=?,turn_id=? WHERE workflow_id=? AND message_id=?",(decision['text'],job.job_id,job.turn_id,workflow_id,message_id))
         await db_call(finish)
         await db_call(gateway.store.observe_resource_execution,workflow_id,'document:'+message_id,snapshot)
     except (Exception, asyncio.CancelledError):
-        logging.getLogger(__name__).exception('文档后续沟通未完成')
+        logging.getLogger(__name__).exception('后续沟通未完成')
         stopped = job is None or job.snapshot().get('execution_stopped') is True or job.status=='completed'
         if job is None:
             await db_call(gateway.store.observe_resource_execution,workflow_id,'document:'+message_id,dict(status='failed',execution_stopped=True))
@@ -207,8 +296,9 @@ async def run(gateway, workflow_id, document_id, message_id, text, target):
 
 async def messages(request):
     gateway=request.app.state.gateway
-    workflow_id=request.path_params['workflow_id']; document_id=request.path_params['document_id']
+    workflow_id = request.path_params['workflow_id']
     try:
+        document_id = conversation_key(request)
         if request.method=='GET':
             return JSONResponse(await db_call(read,gateway.store,workflow_id,document_id,int(request.query_params.get('after','0'))))
         body=await request.json()
@@ -221,7 +311,7 @@ async def messages(request):
             tasks.add(task);task.add_done_callback(tasks.discard)
         return JSONResponse(dict(messageId=message_id),status_code=202)
     except (ValueError,TypeError,KeyError):
-        return JSONResponse(dict(error='文档或消息无效。'),status_code=400)
+        return JSONResponse(dict(error='沟通对象或消息无效。'),status_code=400)
     except RuntimeError as error:
         return JSONResponse(dict(error=str(error)),status_code=409)
 
@@ -255,9 +345,9 @@ async def workspace(request):
     from workflow_documents import valid_name
     from workflow_store import utc_now
     store = request.app.state.gateway.store
-    w,d = request.path_params['workflow_id'],request.path_params['document_id']
+    w = request.path_params['workflow_id']
     try:
-        doc = await db_call(store.documents,w,document_id=d)
+        d = conversation_key(request)
         action = request.query_params.get('action','context')
         allowed = {'context': {'GET','POST'}, 'upload': {'POST'}, 'file': {'GET','DELETE'}, 'version': {'GET'}}
         if request.method not in allowed.get(action,set()):
@@ -272,6 +362,7 @@ async def workspace(request):
             with store._connect() as db:
                 if request.method!='GET':
                     db.execute('BEGIN IMMEDIATE')
+                _, unavailable = chat_origin(db, w, d)
                 if action=='file':
                     f = attachment_rows(db,w,d,[request.query_params.get('id','')])[0]
                     if request.method=='DELETE':
@@ -282,10 +373,10 @@ async def workspace(request):
                         return JSONResponse({'deleted':True})
                     return Response(bytes(f['content']),media_type=f['media_type'],headers={'X-Content-Type-Options':'nosniff','Cache-Control':'private, no-store'})
                 if request.method=='POST':
-                    state = db.execute('SELECT w.status,o.target_json FROM workflows w JOIN document_chat_origins o USING(workflow_id) WHERE w.workflow_id=? AND o.document_id=?',(w,d)).fetchone()
-                    if not state or state[0] not in TERMINAL or not state[1] or doc['removed']:
-                        raise ValueError('此文档当前不支持沟通。')
-                    snapshot_version(db,w,d)
+                    if unavailable or original_execution_pending(db, w):
+                        raise ValueError(unavailable or '原任务执行尚未确认停止。')
+                    if not d.startswith('step:'):
+                        snapshot_version(db,w,d)
                     if action=='upload':
                         name = request.query_params.get('name','')
                         if not valid_name(name):
@@ -316,7 +407,7 @@ async def workspace(request):
                 for f in files:
                     f['messageIds']=[r[0] for r in db.execute('SELECT m.message_id FROM document_chat_messages m,json_each(m.attachment_ids) a WHERE m.workflow_id=? AND m.document_id=? AND a.value=? ORDER BY m.sequence',(w,d,f['id']))]
                 jira=None
-                binding=store.get_spec(w).get('jiraReservation')
+                binding=None if d.startswith('step:') else store.get_spec(w).get('jiraReservation')
                 if binding:
                     jira={k:binding.get(k) for k in ('issueKey','title')}
                     jira['url']=binding['server'].rstrip('/')+'/browse/'+binding['issueKey']

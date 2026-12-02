@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>步骤沟通</title>
+  <link rel="stylesheet" href="document.css?v=20261113-wait-animation-8">
+  <script defer src="document-chat.js?v=step-chat"></script>
+  <script defer src="document-workspace.js?v=step-chat"></script>
+</head>
+<body class="chat-mode" data-chat-scope="steps">
+  <header><a id="back" href="/">返回运行详情</a><button id="toggle-resources" type="button">附件</button></header>
+  <main>
+    <h1 id="title">步骤沟通</h1>
+    <section id="discussion" aria-labelledby="discussion-title">
+      <div class="discussion-heading">
+        <span class="discussion-icon" aria-hidden="true">↔</span>
+        <div><h2 id="discussion-title">继续沟通</h2><p>向这一步的原执行者提问或提出修改</p></div>
+      </div>
+      <p id="chat-status" role="status">正在读取沟通状态…</p>
+      <div id="chat-messages" aria-live="polite" aria-label="沟通记录" tabindex="0"></div>
+      <div class="chat-composer"><input id="upload" type="file" multiple accept=".txt,image/png,image/jpeg,image/webp"><p id="selected-files"></p>
+        <label for="chat-text">你的消息</label>
+        <textarea id="chat-text" maxlength="4000" rows="2" placeholder="描述你的问题，或希望调整的内容…" aria-describedby="chat-hint"></textarea>
+        <div class="chat-composer-footer">
+          <span id="chat-hint">支持 TXT、PNG、JPEG、WebP · Enter 发送，Shift+Enter 换行</span>
+          <button id="chat-send" type="button" disabled>发送消息</button>
+        </div>
+      </div>
+    </section>
+  <aside id="resources" hidden><h2>步骤附件</h2><div id="files"></div></aside>
+  </main><dialog id="preview"><div class="preview-toolbar"><button id="close-preview" type="button">关闭预览</button></div><div id="preview-body"></div></dialog>
+</body>
+</html>

@@ -3,16 +3,15 @@ const $=s=>document.querySelector(s);
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const uid=()=>`node-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,8)}`;
 const DEFAULT_EXPECTED_OUTPUT="完成本步骤，并返回清晰、完整且可验证的结果。";
-const MODELS=["gpt-6.1-sol","gpt-6-astra"];
-const MODEL_LABELS={"gpt-6-astra":"GPT-6 Astra","gpt-6.1-sol":"GPT-6.1 Sol"};
+const MODELS=["gpt-6.1-sol","gpt-6-astra","gpt-6.2-sol","gpt-6.2-astra"];
 function modelOptionsHtml(value) {
   const previous=value&&!MODELS.includes(value)?`<option value="${esc(value)}" selected disabled>${esc(value)}（已停用，请重新选择）</option>`:'';
-  return previous+MODELS.map(m=>`<option value="${m}" ${value===m?'selected':''}>${MODEL_LABELS[m]}</option>`).join('');
+  return previous+MODELS.map(m=>`<option value="${m}" ${value===m?'selected':''}>${m}</option>`).join('');
 }
 const PERMISSION_LABELS={read_only:"只读",workspace_write:"工作区写入",auto_review:"自动审核",full_access:"完全访问"};
 
-function blockedGroupOptions(selected) {
-  return '<option value="">未启用</option>'+state.dingtalkTargets.filter(t=>t.targetType==="GROUP"&&((t.enabled&&t.available)||t.id===selected)).map(t=>`<option value="${esc(t.id)}">${esc(t.displayName)}${!t.enabled||!t.available?'（已不可用）':''}</option>`).join("");
+function blockedGroupOptions(selected,targets=state.dingtalkTargets) {
+  return '<option value="">未启用</option>'+targets.filter(t=>t.targetType==="GROUP"&&((t.enabled&&t.available)||t.id===selected)).map(t=>`<option value="${esc(t.id)}">${esc(t.displayName)}${!t.enabled||!t.available?'（已不可用）':''}</option>`).join("");
 }
 
 async function api(path,options={}){
@@ -60,17 +59,78 @@ async function loadRuntime({preserveOnFailure=false}={}){
   state.lastRuntimeRefreshAt=new Date().toISOString();
 }
 async function loadBase(page=state.page){
-  if(page==="roles")state.roles=await api("/api/roles");
-  else if(page==="tasks")state.tasks=await api("/api/task-definitions");
+  if(page==="tasks")state.tasks=await api("/api/task-definitions");
   else if(page==="sops"){
     const [roles,sops]=await Promise.all([api("/api/roles"),api("/api/sops"),loadRuntime()]);
     state.roles=roles;state.sops=sops;
     state.jiraAccounts=(await api("/api/jira-accounts")).accounts;
-  }else if(page==="dingtalk"){
-    [state.tasks,state.dingtalkTargets]=await Promise.all([api("/api/task-definitions"),api("/api/dingtalk/targets")]);
-  }else if(page==="dingtalk-targets")state.tasks=await api("/api/task-definitions");
+  }
 }
-function roleCard(x){return `<article class="card role-card"><div class="role-card-selection">${groupCheckbox(x)}</div><div class="role-card-heading"><h3 title="${esc(x.name)}">${esc(x.name)}</h3>${status(x)}</div><div class="role-card-group">${groupMark(x)}</div><p class="role-card-duty">${esc(x.duty||'暂未填写角色职责')}</p><div class="role-card-footer"><span class="meta">更新于 ${time(x.updatedAt)}</span><div class="actions"><button data-action="edit-role" data-id="${esc(x.id)}">编辑</button><button class="role-delete" data-action="delete-role" data-id="${esc(x.id)}">删除</button></div></div></article>`}
+function roleTable(roles){
+  return `<div class="group-table-wrap"><table class="group-table role-table" aria-label="角色列表">
+    <thead><tr><th scope="col" aria-label="选择"></th><th scope="col">角色名称</th><th scope="col">状态</th><th scope="col">分组</th><th scope="col">更新时间</th><th scope="col"><span class="group-operation-label">操作</span></th></tr></thead>
+    <tbody>${roles.map(role=>`<tr>
+      <td>${groupCheckbox(role)}</td>
+      <th scope="row" class="role-table-name">${esc(role.name)}</th>
+      <td>${status(role)}</td>
+      <td>${groupMark(role)}</td>
+      <td class="meta">${time(role.updatedAt)}</td>
+      <td><div class="actions"><button type="button" data-action="edit-role" data-id="${esc(role.id)}">编辑</button><button type="button" data-action="delete-role" data-id="${esc(role.id)}">删除</button></div></td>
+    </tr>`).join('')}</tbody></table></div>`;
+}
+const ROLE_PAGE_SIZE=10;
+let rolePage=1,rolePageGroup=null;
+function renderRoleList(page=rolePage){
+  const roles=state.roles.filter(groupMatches);
+  const pages=Math.max(1,Math.ceil(roles.length/ROLE_PAGE_SIZE));
+  rolePage=groupState.selected===rolePageGroup?Math.max(1,Math.min(page,pages)):1;
+  rolePageGroup=groupState.selected;
+  const content=$("#content");
+  content.className="content role-list";
+  if(roles.length){
+    const start=(rolePage-1)*ROLE_PAGE_SIZE;
+    content.innerHTML=roleTable(roles.slice(start,start+ROLE_PAGE_SIZE))+
+      `<div class="run-pagination" role="group" aria-label="角色列表分页"><span aria-live="polite">第 ${rolePage} / ${pages} 页</span><div class="actions"><button type="button" data-role-page="${rolePage-1}" ${rolePage===1?"disabled":""}>上一页</button><button type="button" data-role-page="${rolePage+1}" ${rolePage===pages?"disabled":""}>下一页</button></div></div>`;
+  }else content.innerHTML=roleEmptyState();
+  renderCatalogActions(roles.length);
+}
+async function openRunTask(task){
+  const {agents}=await api("/api/agents");
+  const form=$("#runTaskForm");
+  const machines=agents.filter(machine=>machine.groupId===task.groupId && machine.debugMode &&
+    machine.enabled && machine.testStatus==="passed" && machine.capabilities.includes("executor"));
+  const defaultLabel=task.dispatchMode==="fixed"?"使用 SOP 配置的固定执行机":"自动分配普通执行机";
+  form.elements.executor.innerHTML=`<option value="">${defaultLabel}</option>`+machines.map(machine=>
+    `<option value="${esc(machine.agentId)}">调试 · ${esc(machine.remark||machine.agentId)}（${esc(machine.ip)}:${esc(machine.port)}）</option>`).join("");
+  form.dataset.taskId=task.id;
+  $("#runTaskTitle").textContent="运行任务 · "+task.name;
+  $("#runTaskDialog").showModal();
+}
+$("#runTaskDialog").addEventListener("cancel",event=>{
+  if($("#runTaskForm").querySelector('[type="submit"]').disabled)event.preventDefault();
+});
+$("#runTaskForm").addEventListener("submit",async event=>{
+  const form=event.currentTarget;
+  event.preventDefault();
+  const submit=form.querySelector('[type="submit"]');
+  if(submit.disabled)return;
+  submit.disabled=true;
+  form.elements.executor.disabled=true;
+  const id=form.dataset.taskId, executor=form.elements.executor.value;
+  try{
+    const query=executor?"?"+new URLSearchParams({debugExecutorId:executor}):"";
+    const run=await api(`/api/task-definitions/${id}/runs${query}`,{method:"POST"});
+    $("#runTaskDialog").close();
+    if(run.requestId){
+      sessionStorage.setItem("jira-start:"+id,run.requestId);
+      toast("正在查找 Jira 工单，可在分发中心查看进度");
+      watchJiraStart(id,run.requestId);
+    }else{
+      toast("任务已提交");
+      window.open(run.monitorUrl,"_blank","noopener");
+    }
+  }catch(error){toast(error.message)}finally{submit.disabled=false;form.elements.executor.disabled=false}
+});
 function taskCard(x){const binding=x.dingtalkTarget?`${targetTypeLabel(x.dingtalkTarget.targetType)} ${x.dingtalkTarget.displayName}`:"未设置钉钉通知";return `<article class="card role-card task-card"><div class="role-card-selection">${groupCheckbox(x)}</div><div class="role-card-heading"><h3 title="${esc(x.name)}">${esc(x.name)}</h3>${status(x)}</div><div class="role-card-group">${groupMark(x)}${x.activeWorkflowId?'<span class="badge task-running">运行中</span>':''}</div><p class="role-card-duty">${esc(x.objective||"暂未填写任务目标")}</p><div class="task-card-context"><span title="${esc(x.sopName||'')}"><b>SOP</b>${esc(x.sopName||"未选择工作流")}</span><span title="${esc(binding)}"><b>通知</b>${esc(binding)}</span></div><div class="role-card-footer"><span class="meta">更新于 ${time(x.updatedAt)}</span><div class="actions"><button class="primary" ${!x.groupId?'disabled title="请先归组"':''} data-action="run-task" data-id="${esc(x.id)}">运行</button><button data-action="runs" data-id="${esc(x.id)}" data-name="${esc(x.name)}">记录</button><button data-action="edit-task" data-id="${esc(x.id)}">编辑</button><button data-action="copy-task" data-id="${esc(x.id)}">复制</button><button class="role-delete" data-action="delete-task" data-id="${esc(x.id)}">删除</button></div></div></article>`}
 
 function connectionStatus(value){
@@ -94,7 +154,7 @@ function renderDingTalkConfig(){
       <div id="dingtalkTestResult" class="test-result"></div>
       <footer><button type="button" data-dingtalk-test>测试连接</button><button class="primary" type="submit">保存配置</button></footer>
     </form>
-  </section><section class="settings-panel" id="blockedConfigPanel">正在加载开发人通知配置…</section>`;
+  </section><section class="settings-panel" id="blockedConfigPanel">正在加载结束通知配置…</section>`;
   loadBlockedConfig();
 }
 function dingtalkPayload(){
@@ -103,6 +163,25 @@ function dingtalkPayload(){
 }
 
 function targetTypeLabel(value){return value==="PERSON"?"人员":"群聊"}
+function fetchTargetTab(type){
+  return api(type==="PERSON"?"/api/dingtalk/targets/directory":"/api/dingtalk/targets/groups");
+}
+function displayTargetTab(type,data,resetDepartments){
+  state.dingtalkTargetType=type;
+  state.dingtalkTargets=type==="PERSON"?data.people:data;
+  if(type==="PERSON"){
+    state.dingtalkDirectory=data;
+    if(resetDepartments)state.dingtalkCollapsedDepartments=new Set(data.departments.map(d=>d.externalId));
+  }
+  renderDingTalkTargets();
+}
+async function reloadTargetTab(type,resetDepartments=false){
+  const version=++pageRenderVersion;
+  const data=await fetchTargetTab(type);
+  if(version===pageRenderVersion&&state.page==="dingtalk-targets"){
+    displayTargetTab(type,data,resetDepartments);
+  }
+}
 function renderDingTalkTargets(){
   const configured=!!state.dingtalk?.clientId,items=state.dingtalkTargets.filter(x=>x.targetType===state.dingtalkTargetType);
   const list=state.dingtalkTargetType==="PERSON"?directoryView(configured,items):`<div class="target-list">${!configured?'<div class="empty">请先在“钉钉机器人”页面保存 Client ID 和 Client Secret。</div>':items.length?items.map(targetCard).join(""):'<div class="empty">暂无群聊，请先在目标群中 @ 机器人。</div>'}</div>`;
@@ -110,7 +189,7 @@ function renderDingTalkTargets(){
   $("#content").innerHTML=`<section class="target-panel">
     <div class="settings-heading"><div><h2>钉钉通知对象</h2><p>一个群或人员可接收多个任务的通知；通知配置不限制机器人使用权限。</p></div>${configured?'<span class="connection-status online"><i></i>应用已配置</span>':'<span class="connection-status off"><i></i>请先配置机器人</span>'}</div>
     <div class="target-toolbar"><div class="target-tabs"><button class="${state.dingtalkTargetType==="GROUP"?"active":""}" data-target-type="GROUP">群聊</button><button class="${state.dingtalkTargetType==="PERSON"?"active":""}" data-target-type="PERSON">人员</button></div>${state.dingtalkTargetType==="GROUP"?`<button data-target-refresh ${configured?"":"disabled"}>刷新群聊</button>`:`<button data-target-sync ${configured?"":"disabled"}>同步公司人员</button>`}</div>
-    <p class="hint">${state.dingtalkTargetType==="GROUP"?'在群里首次 @ 机器人后，点击“刷新群聊”；管理员确认名称并启用后才可供任务定义选择。':'点击“同步公司人员”从钉钉通讯录拉取。人员“启用”控制普通通知对象选择；开发人自动通知按姓名匹配通讯录中的可用人员，不要求启用。'}</p>
+    <p class="hint">${state.dingtalkTargetType==="GROUP"?'在群里首次 @ 机器人后，点击“刷新群聊”；管理员确认名称并启用后才可供任务定义选择。':'点击“同步公司人员”从钉钉通讯录拉取。人员“启用”控制普通通知对象选择；结束通知按姓名唯一匹配通讯录中的可用人员，不要求启用。'}</p>
     ${list}
   </section>`;
 }
@@ -176,33 +255,45 @@ async function render({reload=true}={}){
   if(state.page!=="machines"&&typeof leaveMachines==="function")leaveMachines();
   const version=++pageRenderVersion,page=state.page;
   const current=()=>version===pageRenderVersion&&state.page===page;
-  if(reload)await loadGroups();
+  if(page==="schedules"){
+    $("#sopPicker").hidden=true;
+    await renderSchedules(reload,current);return;
+  }
+  if(reload&&page==="roles"){
+    const [roles]=await Promise.all([api("/api/roles/summaries"),loadGroups("/api/agent-groups",current)]);
+    if(!current())return;
+    state.roles=roles;
+    const counts=new Map();
+    for(const role of roles)counts.set(role.groupId,(counts.get(role.groupId)||0)+1);
+    for(const group of groupState.items)group.roleCount=counts.get(group.id)||0;
+  }else if(reload&&page!=="dingtalk"&&page!=="dingtalk-targets")await loadGroups("/api/groups",current);
   if(!current())return;
-  renderGroupFilter();
   $("#sopPicker").hidden=page!=="sops";
+  if(state.page==="machines"){await renderMachines();return}
+  renderGroupFilter();
   if(state.page==="groups"){await renderGroups();return}
-  if(state.page==="schedules"){await renderSchedules();return}
   if(state.page==="jira-accounts"){await renderJiraAccounts();return}
   if(state.page==="jira"){await renderJiraRuns();return}
   if(state.page==="runs"){await renderRunCatalog();return}
-  if(state.page==="machines"){await renderMachines();return}
   if(state.page==="skills"){await renderSkills();return}
   if(state.page==="mcps"){await renderMcps();return}
-  if(reload){if(state.page==="runtime")await loadRuntime();else await loadBase(page)}
+  if(page==="dingtalk"||page==="dingtalk-targets"){
+    $(".toolbar").classList.add("hidden");
+    const type=state.dingtalkTargetType;
+    const reads=[api("/api/dingtalk/config"),api("/api/task-definitions")];
+    if(page==="dingtalk-targets")reads.push(fetchTargetTab(type));
+    const [config,tasks,data]=await Promise.all(reads);
+    if(!current())return;
+    state.dingtalk=config;state.tasks=tasks;
+    if(page==="dingtalk")renderDingTalkConfig();
+    else {
+      if(type==="GROUP")state.dingtalkDirectory=null;
+      displayTargetTab(type,data,true);
+    }
+    return;
+  }
+  if(reload&&page!=="roles"){if(page==="runtime")await loadRuntime();else await loadBase(page)}
   if(!current())return;
-  if(state.page==="dingtalk"){
-    $(".toolbar").classList.add("hidden");
-    state.dingtalk=await api("/api/dingtalk/config");
-    if(!current())return;
-    renderDingTalkConfig();return;
-  }
-  if(state.page==="dingtalk-targets"){
-    $(".toolbar").classList.add("hidden");
-    [state.dingtalk,state.dingtalkTargets,state.dingtalkDirectory]=await Promise.all([api("/api/dingtalk/config"),api("/api/dingtalk/targets"),api("/api/dingtalk/targets/directory")]);
-    if(!current())return;
-    state.dingtalkCollapsedDepartments=new Set((state.dingtalkDirectory.departments||[]).map(x=>x.externalId));
-    renderDingTalkTargets();return;
-  }
   if(state.page==="runtime"){
     $(".toolbar").classList.add("hidden");
     renderRuntimeStatus();return;
@@ -213,11 +304,11 @@ async function render({reload=true}={}){
     renderSopWorkspace();return;
   }
   $(".toolbar").classList.remove("hidden");
-  const data=state[state.page].filter(groupMatches);
-  $("#content").className="content";
-  $("#content").classList.toggle("role-grid",["roles","tasks"].includes(state.page));
-  $("#content").classList.toggle("task-grid",state.page==="tasks");
-  $("#content").innerHTML=data.length?data.map(state.page==="roles"?roleCard:taskCard).join(""):roleEmptyState();
+  if(page==="roles"){renderRoleList();return}
+  const data=state.tasks.filter(groupMatches);
+  const content=$("#content");
+  content.className="content role-grid task-grid";
+  content.innerHTML=data.length?data.map(taskCard).join(""):roleEmptyState();
   renderCatalogActions(data.length);
 }
 function catalogLabel(){return state.page==='roles'?'角色':state.page==='tasks'?'任务':'工作流'}
@@ -246,23 +337,18 @@ document.addEventListener("click",e=>{
   updateRoleSelection();
 });
 $("#content").addEventListener("change",e=>{if(e.target.matches('[data-group-item]'))updateRoleSelection()});
-function openRole(x={enabled:true}){const f=$("#roleForm");f.reset();f.id.value=x.id||"";f.version.value=x.version??0;f.name.value=x.name||"";f.duty.value=x.duty||"";f.enabled.checked=x.enabled!==false;bindGroupForm(f,x);$("#roleDialog").showModal()}
-function openRoleDutyEditor(){
-  const text=$("#roleDutyText");
-  text.value=$("#roleForm").duty.value;
-  text.setCustomValidity("");
-  $("#roleDutyDialog").showModal();
-  text.focus();
+function openRole(x={enabled:true}){const f=$("#roleForm");f.reset();f.id.value=x.id||"";f.version.value=x.version??0;f.name.value=x.name||"";f.duty.value=x.duty||"";f.duty.setCustomValidity("");f.enabled.checked=x.enabled!==false;bindGroupForm(f,x);$("#roleDialog").showModal()}
+let roleEditorLoading=false;
+async function editRole(id){
+  if(roleEditorLoading)return;
+  roleEditorLoading=true;
+  setSyncWait(true,"","");
+  let role;
+  try{role=await api(`/api/roles/${encodeURIComponent(id)}`)}
+  finally{roleEditorLoading=false;setSyncWait(false)}
+  openRole(role);
 }
-$("[data-role-duty-edit]").addEventListener("click",openRoleDutyEditor);
 $("#roleDutyText").addEventListener("input",e=>e.target.setCustomValidity(""));
-$("#roleDutyForm").addEventListener("submit",e=>{
-  e.preventDefault();
-  const text=$("#roleDutyText");
-  if(!text.value.trim()){text.setCustomValidity("请填写角色职责");text.reportValidity();return}
-  $("#roleForm").duty.value=text.value;
-  $("#roleDutyDialog").close();
-});
 function taskRequirements(x={}){return[x.objective||"",x.additionalNotes?`补充要求：\n${x.additionalNotes}`:""].filter(Boolean).join("\n\n")}
 function syncTaskDingTalkTargetFields(f=$("#taskForm"),selectedId=""){const type=f.querySelector('[name="dingtalkTargetType"]:checked')?.value||"NONE",field=f.querySelector("[data-task-target-select]"),select=f.dingtalkTargetId;if(type==="NONE"){field.classList.add("hidden");select.required=false;select.innerHTML='<option value="">不配置主动通知</option>';return}const typeLabel=type==="PERSON"?"人员":"群聊",used=new Set(state.tasks.filter(t=>t.id!==f.id.value&&t.dingtalkTargetId).map(t=>t.dingtalkTargetId)),targets=state.dingtalkTargets.filter(t=>t.targetType===type&&((t.enabled&&t.available&&true)||t.id===selectedId));field.querySelector("[data-task-target-label]").textContent=`选择${typeLabel}`;field.classList.remove("hidden");select.required=true;select.innerHTML=`<option value="">${targets.length?`请选择${typeLabel}`:`暂无可选${typeLabel}`}</option>${targets.map(t=>`<option value="${t.id}" ${t.id===selectedId?"selected":""}>${esc(t.displayName)}${!t.enabled||!t.available?"（已不可用）":""}</option>`).join("")}`;select.value=selectedId||""}
 let taskEditorLoading=false;
@@ -387,7 +473,7 @@ function nodeHtml(s,index){
   return `<article class="flow-node ${state.sop.selectedNodeId===s._clientId?"selected":""}" draggable="true" data-node-id="${s._clientId}">
     <div class="node-order"><span>${index+1}</span><i></i></div>
     <div class="node-body"><div class="node-top"><div class="node-role"><i>${esc(role.name.slice(0,1))}</i><div><strong>${esc(s.displayName||role.name)}</strong><small>${esc(role.name)}${role.enabled===false?" · 已停用":""}</small></div></div><div class="node-buttons"><button data-node-shift="-1" data-node-shift-id="${s._clientId}" title="上移节点" ${index===0?"disabled":""}>↑</button><button data-node-shift="1" data-node-shift-id="${s._clientId}" title="下移节点" ${index===state.sop.draft.steps.length-1?"disabled":""}>↓</button><button data-node-remove="${s._clientId}" title="移除节点">×</button><span class="node-drag" title="按住拖动排序">⠿</span></div></div>
-    <p>${esc(s.instruction||roleById(s.roleId)?.duty||"暂无角色提示词")}</p><div class="node-meta"><span>${esc(s.modelOverride?(MODEL_LABELS[s.modelOverride]||s.modelOverride):`继承 ${MODEL_LABELS[state.sop.draft.defaultStepModel]||state.sop.draft.defaultStepModel}`)}</span><span>按组自动分配</span><span>${s.timeoutSec||1800} 秒</span></div></div>
+    <p>${esc(s.instruction||roleById(s.roleId)?.duty||"暂无角色提示词")}</p><div class="node-meta"><span>${esc(s.modelOverride||`继承 ${state.sop.draft.defaultStepModel}`)}</span><span>按组自动分配</span><span>${s.timeoutSec||1800} 秒</span></div></div>
   </article>`;
 }
 function inspectorHtml(){
@@ -550,7 +636,7 @@ async function selectSop(id){
 }
 function startNewSop(){if(!concreteGroup())return chooseGroup(()=>startNewSop());if(!confirmDiscard())return;setDraft(blankSop());renderSopWorkspace();setTimeout(()=>document.querySelector('[data-sop-field="name"]')?.focus(),0)}
 
-$("#roleForm").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget;if(f.dataset.saving)return;if(!f.duty.value.trim()){openRoleDutyEditor();$("#roleDutyText").reportValidity();return}f.dataset.saving="true";const submit=f.querySelector("button.primary");submit.disabled=true;const b={groupId:f.elements.groupId.value,name:f.name.value,duty:f.duty.value,enabled:f.enabled.checked};try{if(f.id.value){b.version=Number(f.version.value);await api(`/api/roles/${f.id.value}`,{method:"PUT",body:JSON.stringify(b)})}else await api("/api/roles",{method:"POST",body:JSON.stringify(b)});$("#roleDialog").close();toast("角色已保存");render()}catch(x){toast(x.message)}finally{delete f.dataset.saving;submit.disabled=false}});
+$("#roleForm").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget;if(f.dataset.saving)return;if(!f.duty.value.trim()){f.duty.setCustomValidity("请填写角色职责");f.duty.reportValidity();return}f.dataset.saving="true";const submit=f.querySelector("button.primary");submit.disabled=true;const b={groupId:f.elements.groupId.value,name:f.name.value,duty:f.duty.value,enabled:f.enabled.checked};try{if(f.id.value){b.version=Number(f.version.value);await api(`/api/roles/${f.id.value}`,{method:"PUT",body:JSON.stringify(b)})}else await api("/api/roles",{method:"POST",body:JSON.stringify(b)});$("#roleDialog").close();toast("角色已保存");render()}catch(x){toast(x.message)}finally{delete f.dataset.saving;submit.disabled=false}});
 $("#taskForm").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget;if(f.dataset.saving)return;f.dataset.saving="true";const submit=f.querySelector("button.primary");submit.disabled=true;const b={groupId:f.elements.groupId.value,name:f.name.value,objective:f.objective.value,sopId:f.sopId.value,additionalNotes:f.additionalNotes.value,enabled:f.enabled.checked,dingtalkTargetId:f.dingtalkTargetId.value||null,notifyDingTalk:f.notifyDingTalk.checked,blockedNotificationGroupId:f.blockedNotificationGroupId.value};try{await api(f.id.value?`/api/task-definitions/${f.id.value}`:"/api/task-definitions",{method:f.id.value?"PUT":"POST",body:JSON.stringify(b)});$("#taskDialog").close();toast("任务定义已保存");render()}catch(x){toast(x.message)}finally{delete f.dataset.saving;submit.disabled=false}});
 document.addEventListener("click",e=>{const button=e.target.closest("[data-dialog-close]");if(button){const dialog=button.closest("dialog");if(dialog&&dialog.dispatchEvent(new Event("cancel",{cancelable:true})))dialog.close()}});
 $("#taskForm").addEventListener("change",e=>{if(e.target.name==="dingtalkTargetType")syncTaskDingTalkTargetFields(e.currentTarget)});
@@ -558,6 +644,8 @@ $("#taskForm").addEventListener("change",e=>{if(e.target.name==="dingtalkTargetT
 $("#content").addEventListener("click",async e=>{
   let botTestButton=null;
   try{
+    const pageButton=e.target.closest('[data-role-page]');
+    if(pageButton){renderRoleList(Number(pageButton.dataset.rolePage));return}
     if(e.target.closest('[data-role-create]')){if(state.page==='sops')startNewSop();else if(state.page==='tasks')openTask();else openRole();return}
     const runtimeRefresh=e.target.closest("[data-runtime-refresh]");
     if(runtimeRefresh){runtimeRefresh.disabled=true;await refreshAgentRuntimeStatuses();return}
@@ -576,21 +664,29 @@ $("#content").addEventListener("click",async e=>{
     if(!e.target.closest(".agent-picker")){document.querySelectorAll(".agent-picker-menu").forEach(item=>item.hidden=true);document.querySelectorAll("[data-agent-menu-toggle]").forEach(item=>item.setAttribute("aria-expanded","false"))}
     const dingtalkTest=e.target.closest("[data-dingtalk-test]");
     if(dingtalkTest){botTestButton=dingtalkTest;dingtalkTest.disabled=true;const result=await api("/api/dingtalk/config/test",{method:"POST",body:JSON.stringify(dingtalkPayload())});const output=$("#dingtalkTestResult");output.className=`test-result ${result.success?"success":"error"}`;output.textContent=result.message;dingtalkTest.disabled=false;return}
-    const targetType=e.target.closest("[data-target-type]");if(targetType){state.dingtalkTargetType=targetType.dataset.targetType;renderDingTalkTargets();return}
+    const targetType=e.target.closest("[data-target-type]");if(targetType){
+      if(targetType.dataset.targetType===state.dingtalkTargetType)return;
+      setSyncWait(true,"","");
+      try{await reloadTargetTab(targetType.dataset.targetType,!state.dingtalkDirectory)}finally{setSyncWait(false)}
+      return;
+    }
     const departmentToggle=e.target.closest("[data-department-toggle]");if(departmentToggle){const id=departmentToggle.dataset.departmentToggle;if(state.dingtalkCollapsedDepartments.has(id))state.dingtalkCollapsedDepartments.delete(id);else state.dingtalkCollapsedDepartments.add(id);renderDingTalkTargets();return}
     const department=e.target.closest("[data-department-id]");if(department){state.dingtalkDepartmentId=department.dataset.departmentId;renderDingTalkTargets();return}
-    const targetRefresh=e.target.closest("[data-target-refresh]");if(targetRefresh){targetRefresh.disabled=true;try{state.dingtalkTargets=await api("/api/dingtalk/targets");renderDingTalkTargets();toast("群聊列表已刷新")}finally{if(document.body.contains(targetRefresh))targetRefresh.disabled=false}return}
-    const sync=e.target.closest("[data-target-sync]");if(sync){sync.disabled=true;setSyncWait(true);try{const result=await api("/api/dingtalk/targets/sync-people",{method:"POST"});[state.dingtalkTargets,state.dingtalkDirectory]=await Promise.all([api("/api/dingtalk/targets"),api("/api/dingtalk/targets/directory")]);state.dingtalkCollapsedDepartments=new Set((state.dingtalkDirectory.departments||[]).map(x=>x.externalId));renderDingTalkTargets();toast(`同步完成：新增 ${result.created}，更新 ${result.updated}，失效 ${result.unavailable}`)}finally{if(document.body.contains(sync))sync.disabled=false;setSyncWait(false)}return}
+    const targetRefresh=e.target.closest("[data-target-refresh]");if(targetRefresh){targetRefresh.disabled=true;try{await reloadTargetTab("GROUP");toast("群聊列表已刷新")}finally{if(document.body.contains(targetRefresh))targetRefresh.disabled=false}return}
+    const sync=e.target.closest("[data-target-sync]");if(sync){sync.disabled=true;setSyncWait(true);try{const result=await api("/api/dingtalk/targets/sync-people",{method:"POST"});await reloadTargetTab("PERSON",true);toast(`同步完成：新增 ${result.created}，更新 ${result.updated}，失效 ${result.unavailable}`)}finally{if(document.body.contains(sync))sync.disabled=false;setSyncWait(false)}return}
     const targetAction=e.target.closest("[data-target-save],[data-target-test],[data-target-delete]");
-    if(targetAction){const card=targetAction.closest("[data-target-id]"),id=card.dataset.targetId,target=state.dingtalkTargets.find(x=>x.id===id);if(targetAction.matches("[data-target-save]")){const nameInput=card.querySelector("[data-target-name]");await api(`/api/dingtalk/targets/${id}`,{method:"PUT",body:JSON.stringify({displayName:nameInput?nameInput.value.trim():target?.displayName||"",enabled:card.querySelector("[data-target-enabled]").checked})});toast("通知对象已保存")}else if(targetAction.matches("[data-target-test]")){await api(`/api/dingtalk/targets/${id}/test`,{method:"POST"});toast("测试消息已发送")}else{if(!confirm("确定删除这个通知对象？"))return;await api(`/api/dingtalk/targets/${id}`,{method:"DELETE"});toast("通知对象已删除")}state.dingtalkTargets=await api("/api/dingtalk/targets");renderDingTalkTargets();return}
+    if(targetAction){const card=targetAction.closest("[data-target-id]"),id=card.dataset.targetId,target=state.dingtalkTargets.find(x=>x.id===id);if(targetAction.matches("[data-target-save]")){const nameInput=card.querySelector("[data-target-name]");await api(`/api/dingtalk/targets/${id}`,{method:"PUT",body:JSON.stringify({displayName:nameInput?nameInput.value.trim():target?.displayName||"",enabled:card.querySelector("[data-target-enabled]").checked})});toast("通知对象已保存")}else if(targetAction.matches("[data-target-test]")){await api(`/api/dingtalk/targets/${id}/test`,{method:"POST"});toast("测试消息已发送")}else{if(!confirm("确定删除这个通知对象？"))return;await api(`/api/dingtalk/targets/${id}`,{method:"DELETE"});toast("通知对象已删除")}if(card.isConnected)await reloadTargetTab(state.dingtalkTargetType);return}
     const action=e.target.closest("button[data-action]");
     if(action){
       const id=action.dataset.id,a=action.dataset.action;
-      if(a==="edit-role")openRole(state.roles.find(x=>x.id===id));
+      if(a==="edit-role")return await editRole(id);
       if(a==="edit-task")openTask(await api(`/api/task-definitions/${id}`));
       if(a.startsWith("delete-")&&confirm("确定删除？")){const path=a==="delete-role"?`roles/${id}`:`task-definitions/${id}`;await api(`/api/${path}`,{method:"DELETE"});toast("已删除");await render()}
       if(a==="copy-task"){await api(`/api/task-definitions/${id}/copy`,{method:"POST"});toast("已创建副本");await render()}
-      if(a==="run-task"){action.disabled=true;const r=await api(`/api/task-definitions/${id}/runs`,{method:"POST"});if(r.requestId){sessionStorage.setItem("jira-start:"+id,r.requestId);toast("正在查找 Jira 工单，可在分发中心查看进度");watchJiraStart(id,r.requestId)}else{toast("任务已提交");window.open(r.monitorUrl,"_blank","noopener");}action.disabled=false}
+      if(a==="run-task"){
+        action.disabled=true;
+        try{await openRunTask(state.tasks.find(task=>task.id===id))}finally{action.disabled=false}
+      }
       if(a==="runs")showRuns(id,action.dataset.name);return;
     }
     const del=e.target.closest("[data-sop-delete]");
@@ -700,7 +796,7 @@ async function showRuns(id, name, page = 0, status = "") {
     page = result.page;
     runHistory.page = page;
     const labels = {submitting:"正在提交",queued:"等待开始",running:"正在进行",cancelling:"正在停止",completed:"已完成",failed:"未完成",cancelled:"已停止",submit_failed:"提交失败"};
-    $("#runList").innerHTML = (list.length ? list.map(r => `<div class="run"><div class="run-history-heading"><b>${esc(r.workflowId)}</b> <span class="badge" data-status="${esc(r.status)}">${esc((r.termination ? (["completed","failed","cancelled"].includes(r.status) ? (r.termination.outcome === "blocked" ? "因阻断结束" : "无待处理任务，已结束") : "正在结束") : labels[r.status]) || "状态未知")}</span></div><p class="meta">启动时间：${time(r.submittedAt)}${r.sourceWorkflowId ? ` · 重试自 ${esc(r.sourceWorkflowId)}` : ""}</p><div class="actions"><a class="run-monitor" href="${esc(r.monitorUrl)}" target="_blank" rel="noopener">查看监控 ↗</a><button type="button" data-allocation="${esc(r.workflowId)}">机器分配</button><button type="button" data-blocked-status="${esc(r.workflowId)}">开发人通知详情</button><button ${!r.groupId?'disabled title="旧运行请使用最新配置重新运行"':''} data-retry="${esc(r.workflowId)}">按原快照重试</button>${["queued","running","submitting"].includes(r.status) ? `<button data-cancel="${esc(r.workflowId)}" title="当前步骤执行中不支持取消，请在步骤结束后操作">取消</button>` : ""}</div></div>`).join("") : `<div class="empty">${status ? '暂无符合该状态的运行记录' : '暂无运行记录'}</div>`)
+    $("#runList").innerHTML = (list.length ? list.map(r => `<div class="run"><div class="run-history-heading"><b>${esc(r.workflowId)}</b> <span class="badge" data-status="${esc(r.status)}">${esc((r.termination ? (["completed","failed","cancelled"].includes(r.status) ? (r.termination.outcome === "blocked" ? "因阻断结束" : "无待处理任务，已结束") : "正在结束") : labels[r.status]) || "状态未知")}</span></div><p class="meta">启动时间：${time(r.submittedAt)}${r.sourceWorkflowId ? ` · 重试自 ${esc(r.sourceWorkflowId)}` : ""}</p><div class="actions"><a class="run-monitor" href="${esc(r.monitorUrl)}" target="_blank" rel="noopener">查看监控 ↗</a><button type="button" data-allocation="${esc(r.workflowId)}">机器分配</button><button type="button" data-blocked-status="${esc(r.workflowId)}">结束通知详情</button><button ${!r.groupId?'disabled title="旧运行请使用最新配置重新运行"':''} data-retry="${esc(r.workflowId)}">按原快照重试</button>${["queued","running","submitting"].includes(r.status) ? `<button data-cancel="${esc(r.workflowId)}" title="当前步骤执行中不支持取消，请在步骤结束后操作">取消</button>` : ""}</div></div>`).join("") : `<div class="empty">${status ? '暂无符合该状态的运行记录' : '暂无运行记录'}</div>`)
       + `<div class="run-history-pagination"><span>共 ${result.total} 条 · 第 ${page + 1} / ${totalPages} 页</span><div class="actions"><button type="button" data-history-page="${page - 1}" ${page === 0 ? "disabled" : ""}>上一页</button><label>跳至 <input id="runHistoryPage" required type="number" min="1" max="${Math.min(totalPages,100001)}" value="${page + 1}" aria-label="跳转页码"> 页</label><button type="button" data-history-jump>跳转</button><button type="button" data-history-page="${page + 1}" ${page + 1 >= totalPages ? "disabled" : ""}>下一页</button></div></div>`;
   } catch (error) {
     if (request === runHistory.request) $("#runList").innerHTML = `<div class="empty">${esc(error.message)} <button data-history-page="${page}">重新加载</button></div>`;

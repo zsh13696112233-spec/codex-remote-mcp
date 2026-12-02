@@ -40,6 +40,19 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
   @Autowired com.codexflow.configcenter.application.WorkflowRunService service;
 
   @Test
+  void sopOptionsUseCurrentConfigurationWithoutCollectionOrRunHistory() {
+    var task = task();
+    String sop = task.path("sopId").asText();
+    jdbc.update("UPDATE codex_sop_sops SET name=?,enabled=FALSE WHERE id=?", "最新配置名称", sop);
+    assertThat(requests.sopOptions(GROUP).toString()).contains(sop, "最新配置名称");
+    assertThat(requests.sopOptions("").toString()).contains(sop);
+    assertThat(requests.sopOptions(UUID.randomUUID().toString()).isEmpty()).isTrue();
+    jdbc.update("UPDATE codex_sop_sops SET deleted=TRUE WHERE id=?", sop);
+    assertThat(requests.sopOptions(GROUP).toString()).doesNotContain(sop);
+    assertThat(requests.sopOptions("").toString()).doesNotContain(sop);
+  }
+
+  @Test
   void repeatedEmptyRequestsShareImmutableSnapshotAndLegacyRequestsRemainReadable() {
     String taskId = task().path("id").asText();
     var first = requests.enqueue(taskId, "web", null);
@@ -465,6 +478,18 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
               .findFirst()
               .orElseThrow();
       assertThat(service.runScheduled(taskId, later.token()).path("requestId").asText())
+          .isEqualTo(queuedRequest.path("requestId").asText());
+      requests.collectionReady(queuedRequest.path("requestId").asText());
+      jdbc.update(
+          "UPDATE codex_task_schedules SET next_at=? WHERE id=?",
+          Instant.now().minusSeconds(1),
+          id);
+      var afterCollection =
+          schedules.claimDispatches(ZonedDateTime.now(ZoneId.of("Asia/Shanghai")), 100).stream()
+              .filter(d -> d.taskId().equals(taskId))
+              .findFirst()
+              .orElseThrow();
+      assertThat(service.runScheduled(taskId, afterCollection.token()).path("requestId").asText())
           .isNotEqualTo(queuedRequest.path("requestId").asText());
       assertThat(
               jdbc.queryForList(
@@ -575,10 +600,25 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
   @Test
   void poolFreezesBindingOnlyAfterCollectionAndReusesPreparedRun() {
     String taskId = task().path("id").asText();
-    var request = requests.enqueue(taskId, "web", null);
+    var directory = tools.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+    directory
+        .putArray("agents")
+        .addObject()
+        .put("agentId", "debug-a")
+        .put("groupId", GROUP)
+        .put("debugMode", true)
+        .put("enabled", true)
+        .put("testStatus", "passed");
+    when(groupGateway.get("/agents")).thenReturn(directory);
+    var request = requests.enqueue(taskId, "web", null, "debug-a");
+    assertThat(request.path("spec").path("debugExecutorId").asText()).isEqualTo("debug-a");
+    assertThatThrownBy(() -> requests.enqueue(taskId, "web", null))
+        .isInstanceOf(ConflictFailure.class)
+        .hasMessageContaining("debug-a");
     String id = request.path("requestId").asText();
     assertThat(runs.listRuns(taskId)).isEmpty();
-    assertThat(requests.enqueue(taskId, "web", null).path("requestId").asText()).isEqualTo(id);
+    assertThat(requests.enqueue(taskId, "web", null, "debug-a").path("requestId").asText())
+        .isEqualTo(id);
     String reservation = requests.reservation(id);
     var binding =
         tools.jackson.databind.node.JsonNodeFactory.instance
@@ -589,6 +629,7 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
             .put("server", "http://jira.test")
             .put("accountId", "bot");
     var first = requests.prepare(id, binding);
+    assertThat(first.prepared().payload().path("debugExecutorId").asText()).isEqualTo("debug-a");
     assertThat(requests.prepare(id, binding).prepared().workflowId())
         .isEqualTo(first.prepared().workflowId());
     assertThat(first.prepared().payload().path("jiraReservation")).isEqualTo(binding);

@@ -73,22 +73,23 @@ public class WorkflowController {
   }
 
   @org.springframework.web.bind.annotation.RequestMapping(
-      value = "/workflows/{workflowId}/documents/{documentId}/workspace",
+      value = "/workflows/{workflowId}/{scope:documents|steps}/{targetId}/workspace",
       method = {
         org.springframework.web.bind.annotation.RequestMethod.GET,
         org.springframework.web.bind.annotation.RequestMethod.POST,
         org.springframework.web.bind.annotation.RequestMethod.DELETE
       })
-  public ResponseEntity<byte[]> documentWorkspace(
+  public ResponseEntity<byte[]> conversationWorkspace(
       @PathVariable String workflowId,
-      @PathVariable String documentId,
+      @PathVariable String scope,
+      @PathVariable String targetId,
       jakarta.servlet.http.HttpServletRequest request)
       throws java.io.IOException {
     byte[] body = request.getInputStream().readNBytes(20_000_001);
     if (body.length > 20_000_000) throw new IllegalArgumentException("附件不能超过 20 MB。");
     var result =
-        gatewayClient.documentWorkspace(
-            workflowId, documentId, request.getQueryString(), request.getMethod(), body);
+        gatewayClient.conversationWorkspace(
+            workflowId, scope, targetId, request.getQueryString(), request.getMethod(), body);
     return ResponseEntity.ok()
         .contentType(MediaType.parseMediaType(result.contentType()))
         .cacheControl(CacheControl.noStore())
@@ -96,21 +97,23 @@ public class WorkflowController {
         .body(result.body());
   }
 
-  @GetMapping("/workflows/{workflowId}/documents/{documentId}/messages")
-  public JsonNode documentMessages(
+  @GetMapping("/workflows/{workflowId}/{scope:documents|steps}/{targetId}/messages")
+  public JsonNode conversationMessages(
       @PathVariable String workflowId,
-      @PathVariable String documentId,
+      @PathVariable String scope,
+      @PathVariable String targetId,
       @RequestParam(defaultValue = "0") long after) {
-    return gatewayClient.documentMessages(workflowId, documentId, after, null);
+    return gatewayClient.conversationMessages(workflowId, scope, targetId, after, null);
   }
 
-  @PostMapping("/workflows/{workflowId}/documents/{documentId}/messages")
-  public ResponseEntity<JsonNode> documentMessage(
+  @PostMapping("/workflows/{workflowId}/{scope:documents|steps}/{targetId}/messages")
+  public ResponseEntity<JsonNode> conversationMessage(
       @PathVariable String workflowId,
-      @PathVariable String documentId,
+      @PathVariable String scope,
+      @PathVariable String targetId,
       @RequestBody JsonNode body) {
     return ResponseEntity.accepted()
-        .body(gatewayClient.documentMessages(workflowId, documentId, 0, body));
+        .body(gatewayClient.conversationMessages(workflowId, scope, targetId, 0, body));
   }
 
   @GetMapping("/workflows/{workflowId}/documents/{documentId}")

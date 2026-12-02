@@ -3,11 +3,11 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
 const crypto=require('node:crypto').webcrypto;
-function fixture(data){
+function fixture(data, step){
  const elements={},calls=[],documentListeners={};
  function element(){return {scrollHeight:1000,clientHeight:200,scrollTop:0,disabled:false,hidden:true,value:'',textContent:'',children:[],listeners:{},addEventListener(k,f){this.listeners[k]=f},replaceChildren(){this.children=[];this.scrollTop=0},append(x){this.children.push(x)},focus(){},click(){}}}
- for(const id of ['discuss','discussion','chat-status','chat-text','chat-send','chat-messages','refresh','resources'])elements[id]=element();
- const context={window:{},Event:class {},CustomEvent:class {},history:{replaceState(){}},URLSearchParams,AbortSignal,crypto,location:{search:'?workflowId=run&documentId=doc'},document:{body:{classList:{toggle(){}}},dispatchEvent(){},hidden:false,getElementById:id=>elements[id],createElement:element,addEventListener(k,fn){documentListeners[k]=fn}},setInterval(){},fetch:async(url,options)=>{calls.push({url,options});return {ok:true,json:async()=>data}}};
+ for(const id of ['discuss','discussion','chat-status','chat-text','chat-send','chat-messages','refresh','resources','back','title','upload'])elements[id]=element();
+ const context={window:{},Event:class {},CustomEvent:class {},history:{replaceState(){}},URLSearchParams,AbortSignal,crypto,location:{search:step ? '?workflowId=run&step='+step : '?workflowId=run&documentId=doc'},document:{body:{dataset:{chatScope:step?'steps':'documents'},classList:{toggle(){}}},dispatchEvent(){},hidden:false,getElementById:id=>elements[id],createElement:element,addEventListener(k,fn){documentListeners[k]=fn}},setInterval(){},fetch:async(url,options)=>{calls.push({url,options});return {ok:true,json:async()=>data}}};
  vm.runInNewContext(fs.readFileSync(require('node:path').resolve(__dirname,'../../main/resources/static/document-chat.js'),'utf8'),context);
  return {elements,calls,context,documentListeners};
 }
@@ -80,4 +80,15 @@ test('first visible load and new replies at the bottom follow latest messages',a
  f.elements.discuss.listeners.click();await settle();assert.equal(list.scrollTop,list.scrollHeight);
  list.scrollTop=800;data.messages[0].reply='答复';
  await f.documentListeners.visibilitychange();assert.equal(list.scrollTop,list.scrollHeight);
+});
+
+test('step conversation restores its own messages and addresses its own executor',async()=>{
+ const f=fixture({available:true,busy:false,stepName:'验收',messages:[]},2);
+ await settle();
+ assert.equal(f.elements.title.textContent,'第 2 步 · 验收');
+ assert.equal(f.elements.back.href,'/?workflowId=run');
+ f.elements['chat-text'].value='请解释验收结果';
+ await f.elements['chat-send'].listeners.click();
+ assert.ok(f.calls.every(call=>call.url.startsWith('/api/workflows/run/steps/2/messages')));
+ assert.equal(f.calls.filter(call=>call.options.method==='POST').length,1);
 });

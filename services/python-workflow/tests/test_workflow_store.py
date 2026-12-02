@@ -118,6 +118,47 @@ class WorkflowStoreTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.store = WorkflowStore(Path(self.directory.name, "workflows.db"))
 
+    def test_concurrent_starts_migrate_event_index_once(self):
+        with self.store._connect() as db:
+            db.execute("DROP INDEX workflow_events_external_id")
+            db.execute("CREATE UNIQUE INDEX workflow_events_external_id "
+                       "ON workflow_events(external_event_id) WHERE external_event_id IS NOT NULL")
+            version = db.execute("PRAGMA schema_version").fetchone()[0]
+
+        barrier = threading.Barrier(2)
+
+        def reopen():
+            barrier.wait(timeout=5)
+            WorkflowStore(self.store.path)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            starts = [pool.submit(reopen) for _ in range(2)]
+            for start in starts:
+                start.result()
+        with self.store._connect() as db:
+            # 在已初始化的库中，只有一次 DROP 和一次 CREATE 会改变 schema_version。
+            self.assertEqual(db.execute("PRAGMA schema_version").fetchone()[0], version + 2)
+            columns = db.execute("PRAGMA index_info(workflow_events_external_id)")
+            self.assertEqual([column["name"] for column in columns], ["workflow_id", "external_event_id"])
+
+    def test_failed_event_index_migration_preserves_index_and_events(self):
+        self.store.create_workflow(serial_workflow())
+        old_sql = "CREATE INDEX workflow_events_external_id ON workflow_events(external_event_id)"
+        with self.store._connect() as db:
+            db.execute("DROP INDEX workflow_events_external_id")
+            db.execute(old_sql)
+        event = {"workflow_id": "serial-demo", "source": "worker", "event_type": "progress",
+                 "payload": {}, "external_event_id": "duplicate"}
+        self.store.add_events([event, event])
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            WorkflowStore(self.store.path)
+        with self.store._connect() as db:
+            self.assertEqual(db.execute("SELECT sql FROM sqlite_master WHERE name='workflow_events_external_id'")
+                             .fetchone()[0], old_sql)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM workflow_events WHERE external_event_id='duplicate'")
+                             .fetchone()[0], 2)
+
     def waiting_gate(self) -> dict:
         value = serial_workflow()
         value["advanceMode"] = "semi_automatic"

@@ -97,16 +97,13 @@ public class GatewayClient {
         null);
   }
 
-  public BinaryResponse documentWorkspace(
-      String workflowId, String documentId, String query, String method, byte[] body) {
+  public BinaryResponse conversationWorkspace(
+      String workflowId, String scope, String targetId, String query, String method, byte[] body) {
     try {
       var request =
           HttpRequest.newBuilder(
                   gatewayBaseUri.resolve(
-                      "/workflows/"
-                          + pathSegment(workflowId)
-                          + "/documents/"
-                          + pathSegment(documentId)
+                      conversationPath(workflowId, scope, targetId)
                           + "/workspace"
                           + (query == null ? "" : "?" + query)))
               .timeout(Duration.ofSeconds(30))
@@ -132,17 +129,16 @@ public class GatewayClient {
     }
   }
 
-  public JsonNode documentMessages(
-      String workflowId, String documentId, long after, JsonNode body) {
+  public JsonNode conversationMessages(
+      String workflowId, String scope, String targetId, long after, JsonNode body) {
     return exchange(
         body == null ? "GET" : "POST",
-        "/workflows/"
-            + pathSegment(workflowId)
-            + "/documents/"
-            + pathSegment(documentId)
-            + "/messages?after="
-            + after,
+        conversationPath(workflowId, scope, targetId) + "/messages?after=" + after,
         body);
+  }
+
+  private String conversationPath(String workflowId, String scope, String targetId) {
+    return "/workflows/" + pathSegment(workflowId) + "/" + scope + "/" + pathSegment(targetId);
   }
 
   public JsonNode document(String workflowId, String documentId) {

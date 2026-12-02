@@ -219,7 +219,7 @@ class BlockedCardTransportTest {
               var body = json.readTree(subscriber.getBody().toCompletableFuture().get());
               assertThat(body.path("cardAtUserIds").get(0).asText()).isEqualTo("developer");
               assertThat(body.path("cardData").path("cardParamMap").path("body").asText())
-                  .contains("<a atId=\"developer\">开发人</a>");
+                  .contains("<a atId=\"developer\">通知对象</a>");
               assertThat(body.path("cardTemplateId").asText()).isEqualTo("dedicated.schema");
               return response(
                   200,

@@ -56,15 +56,31 @@ class JiraClient:
         return {'identity': identity, 'username': username.strip() if username else None}
 
     def developer_field(self):
+        return self.routing_fields(False)[0]
+
+    def routing_fields(self, need_role):
         fields = self.request('field')
         if not isinstance(fields, list):
             raise JiraHttpError('Jira 字段列表格式无效。')
-        matches = [f.get('id') for f in fields if isinstance(f, dict) and f.get('name') == '开发人']
-        return matches[0] if len(matches) == 1 and isinstance(matches[0], str) and re.fullmatch(r'customfield_[0-9]+', matches[0]) else None
 
-    def search(self, jql, field=None):
-        value = self.request('search', {'jql': jql, 'startAt': 0, 'maxResults': 100,
-                                      'fields': ['summary', 'assignee', 'issuetype', 'priority', 'status'] + ([field] if field else [])})
+        def identifier(name):
+            matches = [f.get('id') for f in fields if isinstance(f, dict) and f.get('name') == name]
+            if len(matches) == 1 and isinstance(matches[0], str) and re.fullmatch(r'customfield_\d+', matches[0]):
+                return matches[0]
+            return None
+
+        role = identifier('处理角色') if need_role else None
+        if need_role and not role:
+            raise JiraHttpError('无法确定唯一的处理角色字段，请检查 Jira 配置。')
+        return identifier('开发人'), role
+
+    def search(self, jql, field=None, *, routing=None):
+        fields = ['summary', 'assignee', 'issuetype', 'priority', 'status']
+        if field:
+            fields.append(field)
+        if routing is not None:
+            fields.extend(name for name in routing if name and name not in fields)
+        value = self.request('search', {'jql': jql, 'startAt': 0, 'maxResults': 100, 'fields': fields})
         if (not isinstance(value, dict) or not isinstance(value.get('issues'), list)
                 or value.get('startAt') != 0 or type(value.get('total')) is not int
                 or value['total'] < len(value['issues']) or (not value['issues'] and value['total'])):
@@ -80,7 +96,17 @@ class JiraClient:
             if not isinstance(title, str):
                 raise JiraHttpError('Jira 工单标题格式无效。')
             result[issue['key']] = (title[:1000], people(fields, field), issue_details(fields))
+            if routing is not None:
+                result[issue['key']] += (tuple(field_values(fields.get(name)) for name in routing),)
         return result
+
+
+def field_values(raw):
+    values = set()
+    for option in raw if isinstance(raw, list) else [raw]:
+        parts = (option.get(k) for k in ('id', 'name', 'key', 'value')) if isinstance(option, dict) else (option,)
+        values.update(str(part).casefold() for part in parts if isinstance(part, (str, int)))
+    return values
 
 
 def people(fields, field):

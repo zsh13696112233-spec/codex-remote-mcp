@@ -1,3 +1,8 @@
+import time
+
+# 从命令行入口计时，包含下方依赖的加载时间。
+_CLI_STARTED_AT = time.monotonic() if __name__ == "__main__" else None
+
 from reasoning_effort import ModelsUnavailable
 import argparse
 import asyncio
@@ -7,7 +12,6 @@ import json
 import logging
 import os
 import socket
-import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -44,6 +48,7 @@ SIDECAR_HEARTBEAT_INTERVAL_SEC = 5
 SIDECAR_LEASE_TIMEOUT_SEC = 20
 SIDECAR_WATCHDOG_INTERVAL_SEC = 1.0
 LOGGER = logging.getLogger(__name__)
+STARTUP_LOGGER = logging.getLogger("uvicorn.error")
 
 
 class WorkflowGateway:
@@ -234,6 +239,7 @@ class WorkflowGateway:
         )
 
     async def _eligible_group_executors(self, specs=None):
+        from workflow_allocation import matches_selection
         from workflow_jira import compatible_agent
         if specs is None:
             specs = await _database_call(self.store.pending_allocation_specs)
@@ -246,6 +252,8 @@ class WorkflowGateway:
         for spec in specs:
             eligible = set()
             for key, row in rows.items():
+                if not matches_selection(row, spec.get("debugExecutorId")):
+                    continue
                 if key in claims or row["group_id"] != spec["groupId"] or row["test_status"] != "passed":
                     continue
                 agent = self.registry.config_from_row(key, row)
@@ -533,7 +541,11 @@ class WorkflowGateway:
             try:
                 if self._jira_pool_task is None or self._jira_pool_task.done():
                     from jira_pool import tick
-                    self._jira_pool_task = asyncio.create_task(tick(self))
+                    previous = self._jira_pool_task
+                    error = previous.exception() if previous and not previous.cancelled() else None
+                    if error:
+                        LOGGER.warning("Jira 采集轮次异常退出，异常类型=%s", type(error).__name__)
+                    self._jira_pool_task = asyncio.create_task(tick(self, interrupted=error is not None))
                 if self._jira_cleanup_task is None or self._jira_cleanup_task.done():
                     self._jira_cleanup_task = asyncio.create_task(self._cleanup_jira_accounts())
                 if time.monotonic() - self._last_resource_check >= 10:
@@ -1767,7 +1779,11 @@ async def cancel_workflow(request: Request) -> Response:
         return _error_response(error, 409)
 
 
-async def ready(_: Request) -> Response:
+async def ready(request: Request) -> Response:
+    started_at = request.app.state.startup_time_for_first_probe
+    if started_at is not None:
+        request.app.state.startup_time_for_first_probe = None
+        STARTUP_LOGGER.info("网关首次响应 /readyz，启动后 %.3f 秒。", time.monotonic() - started_at)
     return JSONResponse({"ready": True})
 
 
@@ -1806,8 +1822,8 @@ async def manage_machines(request: Request) -> Response:
             result = {"valid": True}
         elif request.method == "DELETE" and path.startswith("/agents/"):
             result = await _database_call(registry.delete_agent, key)
-        elif path.endswith("/debug-priority"):
-            result = await _database_call(registry.save_debug_priority, body, key)
+        elif path.endswith("/debug-mode"):
+            result = await _database_call(registry.save_debug_mode, body, key)
         elif path.endswith("/remark"):
             result = await _database_call(registry.save_remark, body, key)
         elif path.endswith("/confirm-restarted"):
@@ -1981,7 +1997,7 @@ def _sidecar_job_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         value = snapshot["businessResult"]
         version = 1
         if isinstance(value, dict):
-            version = 2 if "jiraDeveloper" in value else 1
+            version = 2 if "notificationRecipient" in value else 1
             if "documents" in value:
                 items = value["documents"]
                 version = 4 if isinstance(items, list) and any(isinstance(item, dict) and "primary" in item for item in items) else 3
@@ -2279,10 +2295,13 @@ def create_app(
     db_path: Path | str | None = None,
     orchestrator: Orchestrator | None = None,
 ) -> Starlette:
+    started_at = _CLI_STARTED_AT if _CLI_STARTED_AT is not None else time.monotonic()
     selected_db_path = Path(
         db_path or setting("workflow_db", DEFAULT_DB_PATH)
     ).expanduser()
+    database_started_at = time.monotonic()
     store = WorkflowStore(selected_db_path)
+    STARTUP_LOGGER.info("网关运行库初始化耗时 %.3f 秒。", time.monotonic() - database_started_at)
     supervisor_orchestrator = orchestrator or Orchestrator()
     gateway = WorkflowGateway(store, supervisor_orchestrator)
     from skill_deployment import SkillDeployment
@@ -2296,12 +2315,16 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: Starlette):
+        recovery_started_at = time.monotonic()
         with store._connect() as connection:
             connection.execute("UPDATE document_chat_messages SET state='uncertain',error='服务已重启，请核对原执行情况；未自动重发。' WHERE state='running'")
         await skills.start()
         try:
             await mcps.start()
             await gateway.start()
+            now = time.monotonic()
+            STARTUP_LOGGER.info("网关启动完成，运行恢复耗时 %.3f 秒，累计 %.3f 秒。",
+                                now - recovery_started_at, now - started_at)
             yield
         finally:
             await mcps.stop()
@@ -2317,6 +2340,8 @@ def create_app(
 
     app = Starlette(
         routes=[
+            Route("/workflows/{workflow_id}/steps/{step_number:int}/messages", document_messages, methods=["GET", "POST"]),
+            Route("/workflows/{workflow_id}/steps/{step_number:int}/workspace", document_workspace, methods=["GET", "POST", "DELETE"]),
             Route("/workflows/{workflow_id}/documents/{document_id}/messages", document_messages, methods=["GET", "POST"]),
             Route("/workflows/{workflow_id}/documents/{document_id}/workspace", document_workspace, methods=["GET", "POST", "DELETE"]),
             Route("/workflows/{workflow_id}/input-images", upload_input_image, methods=["POST"]),
@@ -2331,7 +2356,7 @@ def create_app(
             Route("/agents/{agent_id}/models", agent_models, methods=["GET"]),
             Route("/agents/{agent_id}/test", manage_machines, methods=["POST"]),
             Route("/agents/{agent_id}/confirm-restarted", manage_machines, methods=["POST"]),
-            Route("/agents/{agent_id}/debug-priority", manage_machines, methods=["PUT"]),
+            Route("/agents/{agent_id}/debug-mode", manage_machines, methods=["PUT"]),
             Route("/agents/{agent_id}/remark", manage_machines, methods=["PUT"]),
             Route("/agents/{agent_id}", manage_machines, methods=["PUT", "DELETE"]),
             Route("/internal/v1/agents", internal_group_agents, methods=["GET"]),
@@ -2422,6 +2447,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.gateway = gateway
+    app.state.startup_time_for_first_probe = started_at
     app.state.skills = skills
     app.state.mcp_deployment = mcps
     app.router.routes.extend(mcp_routes())

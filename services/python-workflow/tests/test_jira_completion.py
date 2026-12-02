@@ -105,7 +105,7 @@ class CompletionTests(unittest.TestCase):
                 validate_delivery({**delivery, 'commits':[{'repository':'客户端','revision':'42'}]}, 3)
             value = {'summary':'交接完成', 'outcome':'success', 'reason':'', 'document':None,
                      'jiraComment':{'status':'not_applicable','issueKey':'TEST-1','reference':'','detail':''},
-                     'jiraDeveloper':{'status':'not_applicable','accountType':'','accountId':'','displayName':'','detail':''},
+                     "notificationRecipient": None,
                      'jiraDelivery':delivery}
             self.assertEqual(validate(value, 2, jira=True, delivery_version=3), value)
             with self.assertRaises(ValueError):

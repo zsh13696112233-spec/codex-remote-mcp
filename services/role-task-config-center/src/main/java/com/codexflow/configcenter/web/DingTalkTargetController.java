@@ -28,7 +28,12 @@ public class DingTalkTargetController {
 
   @GetMapping
   public List<DingTalkTargetDirectory.TargetView> list() {
-    return service.list();
+    return service.list(null);
+  }
+
+  @GetMapping("/groups")
+  public List<DingTalkTargetDirectory.TargetView> groups() {
+    return service.list("GROUP");
   }
 
   @GetMapping("/directory")

@@ -7,15 +7,17 @@ const root=path.join(__dirname,'../../main/resources/static');
 
 function fixture() {
   const handlers={},calls=[],storage=new Map(),panel={isConnected:true,innerHTML:''};
+  const status={},submit={},form={isConnected:true,groupId:{},personId:{},querySelector:s=>s.includes('status')?status:submit};
+  panel.querySelector=()=>form;
   const context=vm.createContext({
     document:{querySelector:()=>panel,addEventListener:(name,fn)=>handlers[name]=fn},
     state:{dingtalkTargets:[],tasks:[]},esc:String,time:()=>'',targetTypeLabel:()=> '人员',
     blockedGroupOptions:()=>'',toast(){},
     sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
-    api:async(url,options)=>{calls.push({url,options});return {templateId:'test.schema'};},
+    api:async(url,options)=>{calls.push({url,options});return url==='/api/dingtalk/targets'?context.state.dingtalkTargets:{templateId:'test.schema'};},
   });
   vm.runInContext(fs.readFileSync(path.join(root,'blocked-notifications.js'),'utf8'),context);
-  return {context,handlers,calls,storage,panel};
+  return {context,handlers,calls,storage,panel,form,status,submit};
 }
 
 test('person cards retain controls without a Jira mapping entry',()=>{
@@ -31,14 +33,15 @@ test('person cards retain controls without a Jira mapping entry',()=>{
 });
 
 test('configuration explains name matching and still offers group notification tests',async()=>{
-  const {context,panel}=fixture();
+  const {context,panel,form}=fixture();
   context.state.dingtalkTargets=[{id:'disabled-person',targetType:'PERSON',displayName:'开发人',enabled:false,available:true},{id:'gone-person',targetType:'PERSON',displayName:'离职人员',enabled:true,available:false}];
   await vm.runInContext('loadBlockedConfig()',context);
-  assert.match(panel.innerHTML,/全自动成功完成或业务阻断/);
-  assert.match(panel.innerHTML,/显示名精确匹配/);
+  assert.match(panel.innerHTML,/全自动工单正常完成或流程因业务阻断/);
+  assert.match(panel.innerHTML,/SOP 指定的姓名精确匹配/);
+  assert.match(panel.innerHTML,/出现同名时无法通知/);
   assert.match(panel.innerHTML,/不受人员启用开关影响/);
-  assert.match(panel.innerHTML,/value="disabled-person"/);
-  assert.doesNotMatch(panel.innerHTML,/gone-person/);
+  assert.match(form.personId.innerHTML,/value="disabled-person"/);
+  assert.doesNotMatch(form.personId.innerHTML,/gone-person/);
   assert.match(panel.innerHTML,/data-blocked-test/);
   assert.doesNotMatch(panel.innerHTML,/维护.*映射/);
 });
@@ -61,4 +64,15 @@ test('test card submission retains its request ID and recovers after an error',a
   assert.equal(button.disabled,false);
   assert.equal(form.dataset.saving,undefined);
   assert.equal(storage.get('blocked-test-id'),'existing-request');
+});
+
+test('candidate failure leaves template editable and retry enables the test form',async()=>{
+  const {context,panel,form,status,submit}=fixture();
+  context.api=async path=>{if(path.endsWith('/targets'))throw Error('offline');return {templateId:'saved'}};
+  await vm.runInContext('loadBlockedConfig()',context);
+  assert.match(panel.innerHTML,/value="saved"/);
+  assert.match(status.innerHTML,/data-blocked-target-retry/);
+  context.api=async()=>[];context.form=form;
+  await vm.runInContext('loadBlockedTargets(form)',context);
+  assert.equal(submit.disabled,false);assert.equal(status.textContent,'');
 });

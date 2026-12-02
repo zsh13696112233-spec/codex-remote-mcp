@@ -1,17 +1,19 @@
 let scheduleRows=[];
-let scheduleRenderVersion=0;
-async function renderSchedules(){
-  const version=++scheduleRenderVersion;
+async function renderSchedules(reload,current){
   $(".toolbar").classList.remove("hidden");
   $("#content").className="content schedule-content";
   $("#content").innerHTML='<div class="empty">正在加载定时任务…</div>';
   try {
-    const rows=await api("/api/task-schedules?groupId="+encodeURIComponent(groupState.selected));
-    if(state.page!=="schedules"||version!==scheduleRenderVersion)return;
+    const groupsReady=(reload?loadGroups("/api/groups/schedule-counts",current):Promise.resolve())
+      .then(()=>{if(current())renderGroupFilter()});
+    const readRows=()=>current()?api("/api/task-schedules?groupId="+encodeURIComponent(groupState.selected)):[];
+    // 指定组可能已删除，先按最新目录校正 URL；全部分组可立即读取。
+    const [rows]=await Promise.all([groupState.selected?groupsReady.then(readRows):readRows(),groupsReady]);
+    if(!current())return;
     scheduleRows=rows;
     const beijing=v=>v?new Date(v).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false}):"—";
     $("#content").innerHTML=rows.length?rows.map(x=>`<article class="card"><div><h3>${esc(x.name)} ${status(x)} ${groupMark(x)}</h3><p>SOP：${esc(x.sopName)} · 任务定义：${esc(x.taskName)}</p><span class="meta">${x.mode==="daily"?`每天 ${esc(x.dailyTime)}`:`每隔 ${Number(x.intervalMinutes)} 分钟`} · 下次执行（北京时间）：${beijing(x.nextScheduleAt)}${x.available?"":" · 关联任务待归组、已停用或删除"}</span><p class="meta">${x.waitingResources?"等待空闲监督机和执行机，已合并为一次待调度请求。":""}</p></div><div class="actions"><button data-schedule-edit="${esc(x.id)}">编辑</button><button data-schedule-toggle="${esc(x.id)}" ${!x.enabled&&!x.available?"disabled":""}>${x.enabled?"停用":"启用"}</button><button data-schedule-delete="${esc(x.id)}">删除</button></div></article>`).join(""):'<div class="empty">暂无定时任务，点击右上角“新建定时任务”。</div>';
-  } catch(e){if(state.page==="schedules"&&version===scheduleRenderVersion)$("#content").innerHTML=`<div class="empty">加载失败：${esc(e.message)}，请点击刷新重试。</div>`;}
+  } catch(e){if(current())$("#content").innerHTML=`<div class="empty">加载失败：${esc(e.message)}，请点击刷新重试。</div>`;}
 }
 async function openSchedule(x={}){
   const [sops,tasks]=await Promise.all([api("/api/sops"),api("/api/task-definitions")]);

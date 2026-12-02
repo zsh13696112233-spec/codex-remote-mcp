@@ -59,7 +59,7 @@ class BlockedNotificationTest {
         client,
         type,
         external,
-        "developer".equals(external) ? "开发人" : external);
+        "developer".equals(external) ? "李四" : external);
     return id;
   }
 
@@ -81,12 +81,7 @@ class BlockedNotificationTest {
             .put("outcome", "blocked")
             .put("nodeId", "step")
             .put("reason", "缺少源码");
-    termination
-        .putObject("jiraDeveloper")
-        .put("status", "resolved")
-        .put("accountType", "key")
-        .put("accountId", "dev-1")
-        .put("displayName", "开发人");
+    result.putObject("notificationRecipient").put("status", "set").put("displayName", "李四");
     termination
         .putObject("jiraComment")
         .put("issueKey", "TEST-1")
@@ -96,13 +91,13 @@ class BlockedNotificationTest {
   }
 
   @Test
-  void blockedUsesDeveloperAndFrozenTargetOnce() {
+  void blockedUsesRecipientAndFrozenTargetOnce() {
     String id = reserve();
     service.observe(store.read(id));
     assertThat(store.read(id).person().path("externalId").asText()).isEqualTo("developer");
     assertThat(store.read(id).payload().path("body").asText()).contains("第1步", "评论未确认");
     String other = target("PERSON", "other");
-    db.update("UPDATE codex_sop_dingtalk_targets SET display_name=? WHERE id=?", "开发人", other);
+    db.update("UPDATE codex_sop_dingtalk_targets SET display_name=? WHERE id=?", "李四", other);
     db.update("UPDATE codex_sop_dingtalk_targets SET display_name=? WHERE id=?", "新名称", person);
     service.observe(store.read(id));
     service.send(id);
@@ -113,8 +108,20 @@ class BlockedNotificationTest {
             eq(client),
             eq("group"),
             eq("developer"),
-            argThat(data -> "开发人".equals(data.get("_atDisplayName"))));
+            argThat(data -> "李四".equals(data.get("_atDisplayName"))));
     assertThat(store.view(id).get("state")).isEqualTo("delivered");
+  }
+
+  @Test
+  void blockedWithoutJiraUsesSopRecipient() {
+    String id = reserve();
+    var value = runtime();
+    ((ObjectNode) value.path("termination").path("jiraComment")).put("issueKey", "");
+    when(gateway.get("/workflows/" + id)).thenReturn(value);
+    service.observe(store.read(id));
+    var payload = store.read(id).payload();
+    assertThat(payload.path("title").asText()).isEqualTo("任务因阻断结束");
+    assertThat(payload.path("body").asText()).contains("通知对象：李四", "缺少源码").doesNotContain("Jira");
   }
 
   @Test
@@ -139,31 +146,29 @@ class BlockedNotificationTest {
   }
 
   @Test
-  void missingMultipleAndOldProtocolDoNotGuessRecipients() {
-    for (String status : new String[] {"empty", "multiple", "unavailable", ""}) {
+  void missingRecipientDoesNotNotifyEvenWithDeveloper() {
+    for (var value : new ObjectNode[] {runtime(), completedRuntime()}) {
       String id = reserve();
-      var value = runtime();
-      ((ObjectNode) value.path("termination").path("jiraDeveloper")).put("status", status);
+      value.remove("notificationRecipient");
       when(gateway.get("/workflows/" + id)).thenReturn(value);
       service.observe(store.read(id));
-      assertThat(store.read(id).state()).isEqualTo("unavailable");
+      assertThat(store.read(id).state()).isEqualTo("not_applicable");
     }
     verifyNoInteractions(transport);
   }
 
   @Test
-  void namesMatchExactlyAndDuplicatesChooseStableId() {
-    db.update("UPDATE codex_sop_dingtalk_targets SET display_name=? WHERE id=?", "  开发人  ", person);
+  void namesMatchExactlyAndRejectDuplicates() {
+    db.update("UPDATE codex_sop_dingtalk_targets SET display_name=? WHERE id=?", "  李四  ", person);
     entities.clear();
-    assertThat(store.resolvePerson(client, " 开发人 ").path("id").asText()).isEqualTo(person);
+    assertThat(store.resolvePerson(client, " 李四 ").path("id").asText()).isEqualTo(person);
     String other = target("PERSON", "other");
-    db.update("UPDATE codex_sop_dingtalk_targets SET display_name=? WHERE id=?", "开发人", other);
+    db.update("UPDATE codex_sop_dingtalk_targets SET display_name=? WHERE id=?", "李四", other);
     entities.clear();
-    String expected = person.compareTo(other) < 0 ? person : other;
-    assertThat(store.resolvePerson(client, "开发人").path("id").asText()).isEqualTo(expected);
+    assertThatThrownBy(() -> store.resolvePerson(client, "李四")).hasMessageContaining("同名");
     assertThatThrownBy(() -> store.resolvePerson(client, "开发"))
         .isInstanceOf(IllegalArgumentException.class);
-    assertThatThrownBy(() -> store.resolvePerson("another-bot", "开发人"))
+    assertThatThrownBy(() -> store.resolvePerson("another-bot", "李四"))
         .isInstanceOf(IllegalArgumentException.class);
     assertThatThrownBy(() -> store.resolvePerson(client, " "))
         .isInstanceOf(IllegalArgumentException.class);
@@ -178,7 +183,7 @@ class BlockedNotificationTest {
       boolean value = "deleted".equals(column);
       db.update("UPDATE codex_sop_dingtalk_targets SET " + column + "=? WHERE id=?", value, person);
       entities.clear();
-      assertThatThrownBy(() -> store.resolvePerson(client, "开发人"))
+      assertThatThrownBy(() -> store.resolvePerson(client, "李四"))
           .isInstanceOf(IllegalArgumentException.class);
       db.update(
           "UPDATE codex_sop_dingtalk_targets SET " + column + "=? WHERE id=?", !value, person);
@@ -193,11 +198,8 @@ class BlockedNotificationTest {
             .put("status", "completed")
             .put("advanceMode", "automatic")
             .put("response", "已完成代码审核。 token=secret");
-    value
-        .putObject("jiraContext")
-        .put("issueKey", "TEST-2")
-        .put("developerStatus", "resolved")
-        .put("developerName", "开发人");
+    value.putObject("jiraContext").put("issueKey", "TEST-2").put("developerName", "张三");
+    value.putObject("notificationRecipient").put("status", "set").put("displayName", "李四");
     return value;
   }
 
@@ -210,8 +212,8 @@ class BlockedNotificationTest {
     assertThat(notice.state()).isEqualTo("pending");
     assertThat(notice.payload().path("title").asText()).isEqualTo("Jira 自动流程已完成");
     assertThat(notice.payload().path("body").asText())
-        .contains("TEST-2", "开发人", "已完成代码审核")
-        .doesNotContain("secret");
+        .contains("TEST-2", "通知对象：李四", "已完成代码审核")
+        .doesNotContain("secret", "张三");
     assertThat(notice.payload().path("detailLink").asText()).contains(id);
     // 重启后只依赖持久化的 pending 记录投递；无需重新观察或读取 Jira。
     var settings = mock(DingTalkSettingsStore.class);
@@ -246,18 +248,14 @@ class BlockedNotificationTest {
   }
 
   @Test
-  void completedNotificationReportsMissingDeveloperWithoutGuessing() {
-    for (String status :
-        new String[] {"empty", "multiple", "unavailable", "not_applicable", "resolved"}) {
-      String id = reserve();
-      var value = completedRuntime();
-      ((ObjectNode) value.path("jiraContext"))
-          .put("developerStatus", status)
-          .put("developerName", "");
-      when(gateway.get("/workflows/" + id)).thenReturn(value);
-      service.observe(store.read(id));
-      assertThat(store.read(id).state()).isEqualTo("unavailable");
-    }
+  void unresolvedRecipientKeepsTheReasonWithoutSelectingTheDeveloper() {
+    String id = reserve();
+    var value = completedRuntime();
+    value.putObject("notificationRecipient").put("status", "unavailable").put("reason", "未确认接手人");
+    when(gateway.get("/workflows/" + id)).thenReturn(value);
+    service.observe(store.read(id));
+    assertThat(store.read(id).state()).isEqualTo("unavailable");
+    assertThat(store.read(id).reason()).contains("未确认接手人");
     verifyNoInteractions(transport);
   }
 
@@ -273,7 +271,7 @@ class BlockedNotificationTest {
     entities.clear();
     service.observe(store.read(id));
     assertThat(store.read(id).state()).isEqualTo("unavailable");
-    db.update("UPDATE codex_sop_dingtalk_targets SET display_name=? WHERE id=?", "开发人", person);
+    db.update("UPDATE codex_sop_dingtalk_targets SET display_name=? WHERE id=?", "李四", person);
     entities.clear();
     id = reserve();
     service.observe(store.read(id));

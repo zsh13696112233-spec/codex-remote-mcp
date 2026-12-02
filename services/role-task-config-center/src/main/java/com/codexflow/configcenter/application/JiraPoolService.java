@@ -35,7 +35,11 @@ public class JiraPoolService {
   }
 
   public ObjectNode enqueue(String taskId, String source, String token) {
-    ObjectNode queued = requests.enqueue(taskId, source, token);
+    return enqueue(taskId, source, token, null);
+  }
+
+  public ObjectNode enqueue(String taskId, String source, String token, String debugExecutorId) {
+    ObjectNode queued = requests.enqueue(taskId, source, token, debugExecutorId);
     queued.remove("spec");
     return queued;
   }
@@ -60,7 +64,8 @@ public class JiraPoolService {
         state,
         sopId,
         new JiraPagination(null, 50),
-        new JiraPagination(null, 50));
+        new JiraPagination(null, 50),
+        false);
   }
 
   public JsonNode board(
@@ -71,8 +76,15 @@ public class JiraPoolService {
       String state,
       String sopId,
       JiraPagination pagination,
-      JiraPagination collections) {
+      JiraPagination collections,
+      boolean autoSelectSop) {
     if (!sopId.isEmpty()) java.util.UUID.fromString(sopId);
+    var options = requests.sopOptions(group);
+    if (autoSelectSop && !group.isEmpty() && sopId.isEmpty() && options.size() == 1) {
+      sopId = options.get(0).path("sopId").asText();
+      if (pagination.page() != null) pagination = new JiraPagination(1, pagination.pageSize());
+      if (collections.page() != null) collections = new JiraPagination(1, collections.pageSize());
+    }
     String filters =
         "&project="
             + encode(project)
@@ -102,7 +114,33 @@ public class JiraPoolService {
         ((ObjectNode) execution)
             .put("monitorUrl", runs.monitorUrl(execution.path("workflowId").asText()));
     }
+    result.put("effectiveSopId", sopId);
+    result.set("sops", options);
     result.set("schedules", requests.scheduleOverview(group));
+    return result;
+  }
+
+  public JsonNode collections(String group, String sopId, String kind, JiraPagination pagination) {
+    if (!sopId.isEmpty()) java.util.UUID.fromString(sopId);
+    if (!kind.equals("poll") && !kind.equals("dispatch"))
+      throw new IllegalArgumentException("记录类型无效。");
+    ObjectNode result =
+        (ObjectNode)
+            gateway.get(
+                "/jira-collections?groupId="
+                    + encode(group)
+                    + "&sopId="
+                    + encode(sopId)
+                    + "&kind="
+                    + kind
+                    + pagination.query(null));
+    result.set("sops", requests.sopOptions(group));
+    return result;
+  }
+
+  public JsonNode history(String group, Long before, String sopId, JiraPagination pagination) {
+    ObjectNode result = (ObjectNode) workflows.jiraRuns(group, before, sopId, pagination);
+    result.set("sops", requests.sopOptions(group));
     return result;
   }
 
@@ -120,7 +158,15 @@ public class JiraPoolService {
       boolean items,
       String sopId) {
     return statistics(
-        group, project, category, developer, before, items, sopId, new JiraPagination(null, 50));
+        group,
+        project,
+        category,
+        developer,
+        before,
+        items,
+        sopId,
+        new JiraPagination(null, 50),
+        false);
   }
 
   public JsonNode statistics(
@@ -131,7 +177,8 @@ public class JiraPoolService {
       Long before,
       boolean items,
       String sopId,
-      JiraPagination pagination) {
+      JiraPagination pagination,
+      boolean bySop) {
     if (!sopId.isEmpty()) java.util.UUID.fromString(sopId);
     ObjectNode result =
         (ObjectNode)
@@ -148,11 +195,13 @@ public class JiraPoolService {
                     + encode(developer)
                     + (sopId.isEmpty() ? "" : "&sopId=" + sopId)
                     + (before == null ? "" : "&before=" + before)
-                    + pagination.query(before));
+                    + pagination.query(before)
+                    + (bySop ? "&bySop=true" : ""));
     for (JsonNode item : result.path("items")) {
       if (item.hasNonNull("workflowId"))
         ((ObjectNode) item).put("monitorUrl", runs.monitorUrl(item.path("workflowId").asText()));
     }
+    result.set("sops", requests.sopOptions(group));
     return result;
   }
 
@@ -194,6 +243,7 @@ public class JiraPoolService {
         requests.state(id, "waiting", "等待独立采集更新工单池。");
         return;
       }
+      if (request.path("source").asText().equals("schedule")) requests.collectionReady(id);
       if (!request.hasNonNull("reservationId")) {
         if (result.path("pending").asInt() == 0) {
           requests.state(id, "empty", "没有待分配工单。");
@@ -206,7 +256,10 @@ public class JiraPoolService {
                 .path("capacity")
                 .asInt()
             == 0) {
-          requests.state(id, "waiting", "工单已采集，等待空闲机器。");
+          requests.state(
+              id,
+              "waiting",
+              spec.has("debugExecutorId") ? "工单已采集，等待所选调试执行机及监督机可用。" : "工单已采集，等待空闲机器。");
           return;
         }
       }

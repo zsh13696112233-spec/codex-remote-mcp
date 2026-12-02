@@ -244,9 +244,9 @@ class WaitStore:
             if result["outcome"] != "blocked" or result["jiraComment"]["issueKey"] != original["jiraComment"]["issueKey"]:
                 raise ValueError("收尾结果不能改变阻断决定或工单身份。")
             original.update(summary=result["summary"], jiraComment=result["jiraComment"])
-            if "jiraDeveloper" in result:
-                original["jiraDeveloper"] = result["jiraDeveloper"]
-            termination = {key: original[key] for key in ("outcome", "reason", "jiraComment", "jiraDeveloper") if key in original}
+            recipient = result.get("notificationRecipient") or original.get("notificationRecipient")
+            self._apply_notification_recipient(connection, workflow_id, recipient)
+            termination = {key: original[key] for key in ("outcome", "reason", "jiraComment")}
             termination["nodeId"] = gate["completed_node_id"]
             connection.execute("UPDATE workflows SET termination_json=?,response=? WHERE workflow_id=?", (json.dumps(termination, ensure_ascii=False), message(termination), workflow_id))
             connection.execute("UPDATE workflow_nodes SET status='failed',response=?,error=?,finished_at=? WHERE workflow_id=? AND node_id=?", (original["summary"], original["reason"], now, workflow_id, gate["completed_node_id"]))

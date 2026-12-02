@@ -213,31 +213,150 @@ test('retired unassigned links return to all and no migration entry is rendered'
   assert.doesNotMatch(nodes.get('#content').innerHTML,/待归组|group-unassigned/);
 });
 
-test('switching to group management ignores an unfinished business page render',async()=>{
-  const {run,nodes,context}=fixture();
-  let release;
-  context.basePending=new Promise(resolve=>{release=resolve});
-  run('loadGroups=async()=>{};loadBase=async()=>{await basePending};state.page="roles"');
+function pendingPageReads(context){
+  const reads=new Map();
+  context.api=path=>{
+    if(path==='/api/gateway/ready')return Promise.resolve({ready:true});
+    return new Promise(resolve=>reads.set(path,resolve));
+  };
+  return reads;
+}
+
+test('role refresh requests the directory and roles together and counts empty groups',async()=>{
+  const {run,nodes,context}=fixture('?groupId=b');
+  const reads=pendingPageReads(context);
+  const directory={groups:[{id:'a',name:'甲组'},{id:'b',name:'乙组'}]};
+  const pending=run('render()');
+  assert.deepEqual([...reads.keys()].sort(),['/api/agent-groups','/api/roles/summaries']);
+  reads.get('/api/agent-groups')(directory);
+  reads.get('/api/roles/summaries')([{id:'r',groupId:'a',name:'甲角色'},{id:'u',groupId:null,name:'旧角色'}]);
+  await pending;
+  assert.ok(nodes.get('#groupFilter').innerHTML.includes('甲组</span><small>1</small>'));
+  assert.ok(nodes.get('#groupFilter').innerHTML.includes('乙组</span><small>0</small>'));
+  assert.match(nodes.get('#content').innerHTML,/这个分组还没有角色/);
+  const refresh=run('render()');
+  reads.get('/api/roles/summaries')([{id:'r',groupId:'b',name:'已改组角色'}]);
+  reads.get('/api/agent-groups')(directory);
+  await refresh;
+  assert.ok(nodes.get('#groupFilter').innerHTML.includes('乙组</span><small>1</small>'));
+  assert.match(nodes.get('#content').innerHTML,/已改组角色/);
+});
+
+test('switching to overview ignores late role and group responses',async()=>{
+  const {run,nodes,context}=fixture('?groupId=b');
+  const reads=pendingPageReads(context);
   const previous=run('render()');
-  await Promise.resolve();await Promise.resolve();
   run('state.page="groups"');
-  await run('render()');
+  const overview=run('render()');
+  reads.get('/api/groups')({groups:[{id:'b',name:'乙组',roleCount:3}]});
+  await overview;
   const expected=nodes.get('#content').innerHTML;
-  release();
+  reads.get('/api/agent-groups')({groups:[]});
+  reads.get('/api/roles/summaries')([]);
   await previous;
   assert.match(expected,/分组名称/);
   assert.equal(nodes.get('#content').innerHTML,expected);
+  assert.equal(run('groupState.selected'),'b');
+  assert.equal(run('groupState.items[0].roleCount'),3);
+  assert.equal(run('state.roles.length'),3);
 });
 
-test('role catalog preserves group filtering and empty creation guidance',async()=>{
+test('all schedules and group counts load together; an older refresh cannot replace a selected group',async()=>{
+  const {run,nodes,context}=fixture();
+  const reads=pendingPageReads(context);
+  run("state.page='schedules'");
+  const previous=run('render()');
+  const counts='/api/groups/schedule-counts',all='/api/task-schedules?groupId=';
+  assert.deepEqual([...reads.keys()].sort(),[counts,all]);
+  const finishOldGroups=reads.get(counts);
+  const changed=run("selectGroup('b')");
+  reads.get(counts)({groups:[{id:'b',name:'乙组',scheduleCount:1}]});
+  await new Promise(resolve=>setImmediate(resolve));
+  reads.get(all+'b')([{id:'r',name:'乙组规则',groupId:'b'}]);
+  await changed;
+  finishOldGroups({groups:[]});reads.get(all)([]);
+  await previous;
+  assert.equal(run('groupState.selected'),'b');
+  assert.match(nodes.get('#content').innerHTML,/乙组规则/);
+  assert.match(nodes.get('#groupFilter').innerHTML,/乙组<\/span><small>1/);
+});
+
+test('schedule refresh restores all rules when the URL group has disappeared',async()=>{
+  const {run,nodes,context}=fixture('?groupId=b');
+  run("state.page='schedules'");
+  const calls=[];
+  context.api=async path=>{
+    calls.push(path);
+    if(path==='/api/groups/schedule-counts')return {groups:[]};
+    if(path==='/api/task-schedules?groupId=')return [{id:'legacy',name:'历史规则',groupId:null}];
+    if(path==='/api/gateway/ready')return {ready:true};
+    throw Error('unexpected request');
+  };
+  await run('render()');
+  assert.equal(run('groupState.selected'),'');
+  assert.match(nodes.get('#content').innerHTML,/历史规则/);
+  assert.ok(!calls.includes('/api/task-schedules?groupId=b'));
+});
+
+test('role catalog renders table rows with their group and actions',async()=>{
   const {run,nodes}=fixture('?groupId=a');
+  run(`state.roles[0].duty='<script>职责</script>';state.roles[0].enabled=false`);
   await run('render({reload:false})');
-  assert.match(nodes.get('#content').innerHTML,/甲角色/);
-  assert.doesNotMatch(nodes.get('#content').innerHTML,/乙角色|旧角色/);
+  const html=nodes.get('#content').innerHTML;
+  assert.match(html,/<table[^>]*aria-label="角色列表"/);
+  assert.doesNotMatch(html,/职责/);
+  assert.match(html,/<th scope="row"[^>]*>甲角色<\/th>/);
+  assert.match(html,/已停用.*甲组/s);
+  assert.match(html,/data-group-item="ra"/);
+  assert.match(html,/data-action="edit-role" data-id="ra"/);
+  assert.match(html,/data-action="delete-role" data-id="ra"/);
+  assert.doesNotMatch(html,/乙角色|旧角色|<article|<script>/);
   assert.match(nodes.get('#groupActions').innerHTML,/共 1 个角色/);
   run('state.roles=[]');await run('render({reload:false})');
   assert.match(nodes.get('#content').innerHTML,/这个分组还没有角色/);
   assert.match(nodes.get('#content').innerHTML,/data-role-create/);
+  assert.doesNotMatch(nodes.get('#content').innerHTML,/<table/);
+});
+
+test('role list pages within the selected group and clamps after deleting the last row',async()=>{
+  const {run,nodes}=fixture();
+  run(`state.roles=Array.from({length:21},(_,i)=>({id:'r'+i,name:'成员'+i,groupId:i<11?'a':'b'}))`);
+  await run('render({reload:false})');
+  const html=()=>nodes.get('#content').innerHTML;
+  assert.match(html(),/第 1 \/ 3 页/);
+  assert.equal((html().match(/data-action="edit-role"/g)||[]).length,10);
+  run('renderRoleList(3)');
+  assert.match(html(),/成员20</);assert.doesNotMatch(html(),/成员19</);
+  assert.match(html(),/disabled>下一页/);
+  run('state.roles.pop();renderRoleList()');
+  assert.match(html(),/第 2 \/ 2 页/);
+  run('groupState.selected="a";renderRoleList()');
+  assert.match(html(),/第 1 \/ 2 页/);assert.match(html(),/disabled>上一页/);
+  run('renderRoleList(2)');
+  assert.match(html(),/成员10</);assert.doesNotMatch(html(),/成员11</);
+  assert.match(nodes.get('#groupActions').innerHTML,/共 11 个角色/);
+});
+
+test('role edit reads fresh detail once per open and releases loading after failure',async()=>{
+  const {run,context}=fixture();
+  const waits=[],shown=[],calls=[];
+  let resolve,reject;
+  context.setSyncWait=visible=>waits.push(visible);
+  context.openRole=role=>shown.push(role);
+  context.api=path=>{calls.push(path);return new Promise((ok,fail)=>{resolve=ok;reject=fail})};
+  const first=run('editRole("ra")');
+  await run('editRole("ra")');
+  reject(Error('读取失败'));
+  await assert.rejects(first,/读取失败/);
+  assert.equal(shown.length,0);
+  for(const version of [2,3]){
+    const edit=run('editRole("ra")');
+    resolve({id:'ra',duty:'职责'+version,version});
+    await edit;
+  }
+  assert.deepEqual(calls,Array(3).fill('/api/roles/ra'));
+  assert.deepEqual(shown.map(role=>role.duty),['职责2','职责3']);
+  assert.deepEqual(waits,[true,false,true,false,true,false]);
 });
 
 test('role batch assignment requires selection and clears its count on deselection',()=>{
@@ -335,6 +454,21 @@ test('top group picker restores current label, escapes names and exposes load er
   assert.equal(nodes.get('#groupFilter').hidden,true);
 });
 
+test('machine management renders the shared group choices inside its executor view',async()=>{
+  const {run,nodes}=fixture('?groupId=b');
+  run("state.page='machines';api=async()=>({agents:[]})");
+  await run('render({reload:false})');
+  assert.equal(nodes.get('#groupFilter').hidden,true);
+  assert.equal(nodes.get('#machineGroupFilter').hidden,false);
+  assert.match(nodes.get('#machineGroupFilter').innerHTML,/<strong>乙组<\/strong>/);
+  const menu=nodes.get('#machineGroupFilter').innerHTML;
+  run("machineView.role='supervisor';updateMachineBoard()");
+  assert.equal(nodes.get('#machineGroupFilter').hidden,true);
+  assert.equal(nodes.get('#machineGroupFilter').innerHTML,menu);
+  run("state.page='roles';renderGroupFilter()");
+  assert.equal(nodes.get('#groupFilter').hidden,false);
+  assert.match(nodes.get('#groupFilter').innerHTML,/<strong>乙组<\/strong>/);
+});
 
 
 test('bulk controls appear only when catalog items are selected',()=>{

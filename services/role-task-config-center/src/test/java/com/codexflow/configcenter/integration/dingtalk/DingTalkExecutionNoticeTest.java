@@ -11,11 +11,11 @@ class DingTalkExecutionNoticeTest {
   @Test
   void jiraStartShowsOnlyAvailableIssueFields() {
     var issue = json.createObjectNode().put("title", "没有编号的标题");
-    assertThat(DingTalkExecutionNotice.jiraStart(issue, true)).isEmpty();
+    assertThat(startCard(issue)).isEqualTo("工作流编号：run\n已领取 Jira 工单并启动任务。");
     issue.put("issueKey", "TEST-1").remove("title");
-    assertThat(DingTalkExecutionNotice.jiraStart(issue, true)).isEqualTo("\nJira：TEST-1");
+    assertThat(startCard(issue)).startsWith("**Jira：TEST-1 · 已领取并启动**\n任务：").doesNotContain("工单标题");
     issue.put("title", " \n\t ");
-    assertThat(DingTalkExecutionNotice.jiraStart(issue, true)).isEqualTo("\nJira：TEST-1");
+    assertThat(startCard(issue)).startsWith("**Jira：TEST-1 · 已领取并启动**\n任务：").doesNotContain("工单标题");
   }
 
   @Test
@@ -24,7 +24,7 @@ class DingTalkExecutionNoticeTest {
         json.createObjectNode()
             .put("issueKey", "TEST-1")
             .put("title", "修复 *筛选*\n[入口](http://jira.internal/a) <标签> token=secret-value");
-    assertThat(DingTalkExecutionNotice.jiraStart(issue, true))
+    assertThat(startCard(issue))
         .contains("修复 \\*筛选\\* \\[入口\\]", "&lt;标签&gt;", "已隐藏")
         .doesNotContain("secret-value", "jira.internal", "<标签>");
   }
@@ -32,8 +32,7 @@ class DingTalkExecutionNoticeTest {
   @Test
   void jiraStartClipsLongTitlesWithoutSplittingUnicode() {
     var issue = json.createObjectNode().put("issueKey", "TEST-1").put("title", "😀".repeat(201));
-    assertThat(DingTalkExecutionNotice.jiraStart(issue, true))
-        .isEqualTo("\nJira：TEST-1\n工单标题：" + "😀".repeat(200) + "…（标题已截断）");
+    assertThat(startCard(issue)).contains("\n工单标题：" + "😀".repeat(200) + "…（标题已截断）\n");
   }
 
   @Test
@@ -41,13 +40,17 @@ class DingTalkExecutionNoticeTest {
     var issue = json.createObjectNode().put("issueKey", "TEST-1");
     var people = issue.putObject("people").put("assignee", "");
     people.putArray("developers").add("<甲>").add("乙");
-    assertThat(DingTalkExecutionNotice.jiraStart(issue, true))
-        .contains("开发人：&lt;甲&gt;、乙", "负责人：未获取");
+    assertThat(startCard(issue)).contains("开发人：&lt;甲&gt;、乙", "经办人：未获取");
     people.putArray("developers");
-    assertThat(DingTalkExecutionNotice.jiraStart(issue, false)).contains("开发人：未获取");
+    assertThat(DingTalkExecutionNotice.jiraStartText(issue)).contains("开发人：未获取");
   }
 
   private final ObjectMapper json = new ObjectMapper();
+
+  private String startCard(ObjectNode issue) {
+    return DingTalkExecutionNotice.jiraStartCard(
+        "run", json.createObjectNode().put("name", "任务").put("sopName", "SOP"), issue);
+  }
 
   private ObjectNode event(String method, String type) {
     var event = json.createObjectNode().put("type", "appserver." + method).put("source", "worker");

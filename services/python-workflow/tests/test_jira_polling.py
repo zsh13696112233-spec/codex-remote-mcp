@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from jira_http import JiraClient, JiraHttpError, people
 from jira_pool import sync_polling, request_collection, collect_sync, collection, reserve, board
+from agent_registry import AgentRegistry
 from workflow_store import WorkflowStore
 from tests.test_jira_accounts import seed_account
 
@@ -15,6 +16,8 @@ class PollingTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.store = WorkflowStore(Path(tmp.name) / 'poll.db')
+        with patch('agent_registry.setting', return_value={}):
+            AgentRegistry(self.store)
         group = str(uuid.uuid4())
         self.task = {'taskDefinitionId': str(uuid.uuid4()), 'groupId': group, 'name': '任务',
                      'jira': {'jql': 'project = TEST', 'connectionId': seed_account(self.store, group)}}
@@ -54,6 +57,23 @@ class PollingTests(unittest.TestCase):
         self.assertEqual(len(board(self.store, sop_id=str(uuid.uuid4()))['items']), 0)
         self.sync([])
         self.assertEqual(board(self.store)['items'][0]['currentSources'], [])
+
+    def test_page_sources_match_issue_and_selected_group(self):
+        self.collect(self.sync(), ('TEST-1', 'TEST-2'))
+        other_group = str(uuid.uuid4())
+        other = {**self.task, 'taskDefinitionId': str(uuid.uuid4()), 'groupId': other_group,
+                 'jira': {**self.task['jira'], 'connectionId': seed_account(self.store, other_group)}}
+        self.collect(self.sync([self.task, other]), ('TEST-1', 'TEST-3'))
+
+        def sources(**filters):
+            return {row['issue_key']: {s['groupId'] for s in row['currentSources']}
+                    for row in board(self.store, **filters)['items']}
+
+        group = self.task['groupId']
+        self.assertEqual(sources(), {'TEST-1': {group, other_group}, 'TEST-2': {group},
+                                     'TEST-3': {other_group}})
+        self.assertEqual(sources(group_id=other_group), {'TEST-1': {other_group}, 'TEST-3': {other_group}})
+        self.assertEqual(sources(page=2, limit=1), {'TEST-2': {group}})
 
     def test_manual_acceptance_entry_needs_no_repair_history(self):
         self.task.update(sopId=str(uuid.uuid4()), sopName='验收')
@@ -141,6 +161,123 @@ class PollingTests(unittest.TestCase):
             collect_sync(self.store, ids[1])
         search.assert_not_called()
         self.assertEqual(collection(self.store, ids[1])['pending'], 1)
+
+    def test_account_union_routes_roles_and_shows_a_single_batch(self):
+        from datetime import datetime, timedelta, timezone
+        base = 'project = "12113" AND status IN ("10205", "Open") AND assignee = currentUser()'
+        def scope(role):
+            return {**self.task, 'name': role, 'taskDefinitionId': str(uuid.uuid4()),
+                    'sopId': str(uuid.uuid4()), 'sopName': role,
+                    'jira': {**self.task['jira'], 'jql': base + f' AND "处理角色" = "{role}" AND issuetype IN ("5", "Bug")'}}
+        plan, execute = scope('Planner'), scope('Implementer')
+        tasks = [plan, execute]
+        identifier = self.sync(tasks)
+        fields = [{'name': '处理角色', 'id': 'customfield_1'}]
+        def issue(key, role):
+            return {'key': key, 'fields': {'summary': '测试', 'project': {'id': '12113', 'key': 'NY'},
+                    'status': {'id': '10205', 'name': '待办'}, 'issuetype': {'id': '5', 'name': '任务'},
+                    'customfield_1': role}}
+        def scan(identifier, issues):
+            queries = []
+            def request(path, body=None):
+                if path == 'field':
+                    return fields
+                self.assertEqual(path, 'search')
+                self.assertIn('customfield_1', body['fields'])
+                self.assertIn('project', body['fields'])
+                queries.append(body['jql'])
+                page = issues if len(queries) == 1 else []
+                return {'issues': page, 'startAt': 0, 'total': len(page)}
+            with patch.object(JiraClient, 'identity', return_value='bot') as identity, patch.object(JiraClient, 'request', side_effect=request):
+                collect_sync(self.store, identifier)
+            identity.assert_called_once()
+            self.assertEqual(len(queries), 2)
+            self.assertIn(' OR ', queries[0])
+
+        scan(identifier, [issue('NY-1', {'value': 'Planner'}), issue('NY-2', {'value': 'Implementer'}),
+                          issue('NY-3', [{'value': 'Planner'}, {'value': 'Implementer'}])])
+        result = board(self.store, collection_page=1)
+        self.assertEqual(result['collectionPagination']['total'], 1)
+        batch = result['collections'][0]
+        self.assertEqual((batch['accountPoll'], batch['count']), (True, 2))
+        self.assertIn('NY-3', batch['reason'])
+        self.assertEqual({r['issue_key']: r['currentSources'][0]['sopName'] for r in result['items']},
+                         {'NY-1': 'Planner', 'NY-2': 'Implementer'})
+        self.assertEqual(board(self.store, sop_id=plan['sopId'])['collections'][0]['count'], 1)
+        with self.store._connect() as db:
+            recent = datetime.now(timezone.utc) - timedelta(seconds=45)
+            db.execute("UPDATE jira_collections SET created_at=?", (recent.isoformat(),))
+        self.assertEqual(self.sync(tasks), identifier)
+        self.due()
+        scan(self.sync(tasks), [issue('NY-1', {'value': 'Implementer'})])
+        item = next(r for r in board(self.store)['items'] if r['issue_key'] == 'NY-1')
+        self.assertEqual([r['sopName'] for r in item['currentSources']], ['Implementer'])
+        self.assertEqual(board(self.store, collection_page=1)['collectionPagination']['total'], 2)
+
+    def test_old_pending_poll_survives_account_batch_schema_upgrade(self):
+        identifier = self.sync()
+        with self.store._connect() as db:
+            db.execute('DROP INDEX idx_jira_account_poll_batch')
+            db.execute('ALTER TABLE jira_collections DROP COLUMN poll_batch_id')
+        self.store = WorkflowStore(self.store.path)
+        self.collect(identifier)
+        self.due()
+        self.collect(self.sync())
+        result = board(self.store, collection_page=1)
+        self.assertEqual(result['collectionPagination']['total'], 2)
+        self.assertTrue(result['collections'][0]['accountPoll'])
+        self.assertIsNone(result['collections'][1]['pollBatchId'])
+        self.assertEqual(result['items'][0]['issue_key'], 'TEST-1')
+
+    def test_records_page_separates_dispatch_and_groups_matching_sop_tasks(self):
+        from jira_pool import collection_records
+        other = {**self.task, 'taskDefinitionId': str(uuid.uuid4()), 'sopId': str(uuid.uuid4()),
+                 'sopName': '另一流程', 'jira': {**self.task['jira'], 'jql': 'project = OTHER'}}
+        self.task.update(sopId=str(uuid.uuid4()), sopName='计划')
+        duplicate = {**self.task, 'taskDefinitionId': str(uuid.uuid4()), 'name': '计划二'}
+        # 批次的代表记录属于另一个 SOP，按“计划”筛选也必须只显示一行。
+        batch = self.sync([other, self.task, duplicate])
+        with patch.object(JiraClient, 'identity', return_value='bot'), patch.object(JiraClient, 'developer_field', return_value=None), patch.object(
+                JiraClient, 'search', side_effect=lambda q, field: {'TEST-1': ('标题', people({}, None), {})} if q == 'project = TEST' else {}):
+            collect_sync(self.store, batch)
+        self.dispatch()
+        with self.store._connect() as db:
+            db.execute("""INSERT INTO jira_collections(request_id,task_id,group_id,name,source,
+                config_json,state,created_at,sop_id,sop_name,count)
+                SELECT ?,task_id,group_id,name,'poll',config_json,'ready','2020-01-01',sop_id,sop_name,0
+                FROM jira_collections WHERE task_id=? LIMIT 1""", (str(uuid.uuid4()), self.task['taskDefinitionId']))
+        def records(kind='poll', sop='', page=1, group=''):
+            return collection_records(self.store, group, sop, kind, page, 1)
+        for sop in ('', self.task['sopId']):
+            latest = records(sop=sop)
+            self.assertEqual(latest['total'], 2)
+            entry = latest['items'][0]
+            self.assertTrue(entry['accountPoll'])
+            self.assertEqual(entry['count'], 1)
+            details = {r['sopName']: r['count'] for r in entry['sopResults']}
+            self.assertEqual(details, {'计划': 1} if sop else {'计划': 1, '另一流程': 0})
+            old = records(sop=sop, page=99)
+            self.assertEqual(old['page'], 2)
+            self.assertIsNone(old['items'][0]['pollBatchId'])
+        dispatch = records(kind='dispatch')
+        self.assertEqual(dispatch['total'], 1)
+        self.assertEqual(dispatch['items'][0]['source'], 'schedule')
+        self.assertEqual(records(group=str(uuid.uuid4()))['total'], 0)
+        with self.assertRaises(ValueError):
+            records(kind='unknown')
+
+    def test_interrupted_batch_is_closed_before_next_account_poll(self):
+        import asyncio
+        from types import SimpleNamespace
+        from jira_pool import tick
+        identifier = self.sync()
+        with self.store._connect() as db:
+            db.execute("UPDATE jira_collections SET state='collecting' WHERE request_id=?", (identifier,))
+        asyncio.run(tick(SimpleNamespace(store=self.store), interrupted=True))
+        self.assertEqual(collection(self.store, identifier)['state'], 'failed')
+        self.due()
+        self.collect(self.sync())
+        self.assertEqual(board(self.store)['items'][0]['issue_key'], 'TEST-1')
 
     def test_repeated_poll_reuses_candidate_and_wait_time_and_survives_reopen(self):
         self.collect(self.sync())

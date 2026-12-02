@@ -7,12 +7,13 @@ const pages = ['groups', 'roles', 'sops', 'tasks', 'schedules', 'runs', 'jira', 
 
 function fixture(page) {
   const calls = [];
-  const gateway = {textContent: '正在检查网关…'};
+  const gateway = {classList:{add(){}},textContent: '正在检查网关…'};
   const context = vm.createContext({
     state: {page, gatewayOnline: false}, document: {hidden: false},
     $: () => gateway,
-    api: async path => {calls.push(path); return {ready: true};},
+    api: async path => {calls.push(path); return path==='/api/gateway/ready'?{ready:true}:new Promise(()=>{});},
     loadGroups: () => new Promise(() => {}),
+    renderGroupFilter() {}, fetchTargetTab: () => new Promise(() => {}),
     refreshMachineStatuses: async () => {},
     updateAgentRuntimeUi() {}, renderRuntimeStatus() {},
   });

@@ -10,10 +10,26 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from workflow_gateway import main
+from workflow_gateway import create_app, main
 
 
 class GatewayStartupTests(unittest.TestCase):
+    def test_startup_timings_and_first_ready_probe(self):
+        from starlette.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("workflow_service_config.SERVICE_CONFIG_PATH", Path(directory, "config.json")), \
+                self.assertLogs("uvicorn.error", level="INFO") as logs:
+            app = create_app(db_path=Path(directory, "workflow.db"))
+            with TestClient(app) as client:
+                for _ in range(2):
+                    response = client.get("/readyz")
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json(), {"ready": True})
+        messages = [record.getMessage() for record in logs.records]
+        for phase in ("网关运行库初始化耗时", "网关启动完成，运行恢复耗时", "网关首次响应 /readyz"):
+            self.assertEqual(sum(message.startswith(phase) for message in messages), 1)
+
     def test_open_event_stream_does_not_block_application_shutdown(self):
         import uvicorn
         from starlette.applications import Starlette

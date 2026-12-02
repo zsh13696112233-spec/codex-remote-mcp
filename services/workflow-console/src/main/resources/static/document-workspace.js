@@ -1,8 +1,9 @@
 'use strict';
 (() => {
- const q=new URLSearchParams(location.search), w=q.get('workflowId'), d=q.get('documentId');
+ const stepChat = document.body.dataset?.chatScope === 'steps';
+ const q=new URLSearchParams(location.search), w=q.get('workflowId'), d=q.get(stepChat ? 'step' : 'documentId');
  if(!w||!d)return;
- const base=`/api/workflows/${encodeURIComponent(w)}/documents/${encodeURIComponent(d)}/workspace`;
+ const base=`/api/workflows/${encodeURIComponent(w)}/${stepChat ? 'steps' : 'documents'}/${encodeURIComponent(d)}/workspace`;
  const el=id=>document.getElementById(id);let files=[],versions=[],initialized=false,readingVersion=null;
  window.documentAttachments=[];
  async function request(query='',options){const r=await fetch(base+query,options);if(!r.ok){let data=await r.json();throw Error(data.error||'资料请求失败');}return r;}
@@ -31,7 +32,7 @@
   else actions.append(button('移除',async()=>{try{await request('?action=file&id='+f.id,{method:'DELETE'});window.documentAttachments=window.documentAttachments.filter(id=>id!==f.id);await load();}catch(e){el('chat-status').textContent=e.message;}}));
   card.append(actions);return card;
  }
- async function load(){try{const data=await (await request()).json();files=data.files;versions=data.versions;if(el('preview').open&&readingVersion&&versions.at(-1)?.version>readingVersion){let notice=el('new-version');if(!notice){notice=button('有新版本，点击查看',()=>{notice.remove();window.openDocumentVersion(versions.at(-1).version);});notice.id='new-version';el('preview-body').prepend(notice);}}el('versions').replaceChildren(...versions.map((v,i)=>button((i===versions.length-1?'最新文档 · ':'')+'第 '+v.version+' 版',()=>window.openDocumentVersion(v.version))));el('files').replaceChildren(...files.map(fileCard));if(data.jira){el('jira-info').hidden=false;el('jira-info').textContent=[data.jira.issueKey,data.jira.title,data.jira.assignee||'负责人未获取',data.jira.status?.name||'状态未获取','已有记录 · 非实时'].join(' · ');el('jira-info').title='负责人采集时间：'+(data.jira.collectedAt||'未获取')+'；状态采集时间：'+(data.jira.status?.checkedAt||'未获取');if(data.jira.url){const link=document.createElement('a');link.href=data.jira.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent=' 打开 Jira';el('jira-info').append(link);}}selected();document.dispatchEvent(new CustomEvent('workspace-loaded',{detail:{files,versions}}));}catch(e){el('chat-status').textContent=e.message;}}
+ async function load(){try{const data=await (await request()).json();files=data.files;versions=data.versions;if(el('preview').open&&readingVersion&&versions.at(-1)?.version>readingVersion){let notice=el('new-version');if(!notice){notice=button('有新版本，点击查看',()=>{notice.remove();window.openDocumentVersion(versions.at(-1).version);});notice.id='new-version';el('preview-body').prepend(notice);}}el('versions')?.replaceChildren(...versions.map((v,i)=>button((i===versions.length-1?'最新文档 · ':'')+'第 '+v.version+' 版',()=>window.openDocumentVersion(v.version))));el('files').replaceChildren(...files.map(fileCard));if(!stepChat && data.jira){el('jira-info').hidden=false;el('jira-info').textContent=[data.jira.issueKey,data.jira.title,data.jira.assignee||'负责人未获取',data.jira.status?.name||'状态未获取','已有记录 · 非实时'].join(' · ');el('jira-info').title='负责人采集时间：'+(data.jira.collectedAt||'未获取')+'；状态采集时间：'+(data.jira.status?.checkedAt||'未获取');if(data.jira.url){const link=document.createElement('a');link.href=data.jira.url;link.target='_blank';link.rel='noopener noreferrer';link.textContent=' 打开 Jira';el('jira-info').append(link);}}selected();document.dispatchEvent(new CustomEvent('workspace-loaded',{detail:{files,versions}}));}catch(e){el('chat-status').textContent=e.message;}}
  async function upload(list){for(const f of list){try{const value=await (await request('?action=upload&name='+encodeURIComponent(f.name),{method:'POST',body:f})).json();if(window.documentAttachments.length<5&&!window.documentAttachments.includes(value.id))window.documentAttachments.push(value.id);}catch(e){el('chat-status').textContent=e.message;}}await load();el('upload').value='';}
  el('upload').onchange=()=>upload(el('upload').files);
  el('chat-text').addEventListener('paste',e=>{if(e.clipboardData.files.length){e.preventDefault();upload(e.clipboardData.files);}});
@@ -42,6 +43,6 @@
  document.addEventListener('message-attachments',e=>{for(const id of e.detail.row.attachmentIds||[]){const f=files.find(x=>x.id===id);if(f)e.detail.item.append(button(f.name,()=>preview(f)));}});
  document.addEventListener('attachments-sent',selected);
  document.addEventListener('chat-open',async()=>{if(!el('discussion').hidden&&!initialized){try{await request('',{method:'POST'});initialized=true;await load();}catch(e){el('chat-status').textContent=e.message;}}});
- load().then(()=>{if(q.get('chat')==='1'){el('discuss').disabled=false;el('discuss').click();}});
+ load().then(()=>{if(!stepChat && q.get('chat')==='1'){el('discuss').disabled=false;el('discuss').click();}});
  setInterval(()=>{if(!document.hidden&&!el('discussion').hidden)load();},10000);
 })();

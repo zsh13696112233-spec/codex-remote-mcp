@@ -153,6 +153,26 @@ class SharedGroupsIntegrationTest {
   }
 
   @Test
+  void scheduleGroupsCountDisabledRulesButExcludeDeletedTasks() {
+    String sopId = sop(A, role(A).path("id").asText()).path("id").asText();
+    String taskId = task(A, sopId).path("id").asText();
+    entities.flush();
+    var saved =
+        schedules.save(
+            null, new TaskScheduleRequest("A_%", sopId, taskId, "interval", null, 1, false, A));
+    assertThat(schedules.list("a_%", A)).containsExactly(saved);
+    assertThat(schedules.list("a_%", B)).isEmpty();
+    var rows = groups.scheduleGroups().path("groups");
+    assertThat(rows.get(0).path("scheduleCount").asInt(-1)).isEqualTo(1);
+    assertThat(rows.get(1).path("scheduleCount").asInt(-1)).isZero();
+    jdbc.update("UPDATE codex_sop_task_definitions SET deleted=TRUE WHERE id=?", taskId);
+    assertThat(groups.scheduleGroups().path("groups").get(0).path("scheduleCount").asInt(-1))
+        .isZero();
+    assertThat(schedules.list("a_%", A).get(0)).containsEntry("available", false);
+    verify(gateway, never()).get("/agents");
+  }
+
+  @Test
   void groupDeletionPreservesFinishedRunsButProtectsActiveRuns() {
     String r = role(A).path("id").asText();
     String s = sop(A, r).path("id").asText();

@@ -75,7 +75,8 @@ async def jira_capacity(request):
             count += 1
         pending = await _database_call(gateway.store.pending_allocation_specs)
         # 同一任务尚有排队项时合并下一次触发。其他组不可运行的队列不能阻塞本组空闲机器。
-        waiting = any(item.get("taskDefinitionId") == spec.get("taskDefinitionId") for item in pending)
+        waiting = any(item.get("taskDefinitionId") == spec.get("taskDefinitionId")
+                      and item.get("debugExecutorId") == spec.get("debugExecutorId") for item in pending)
         return JSONResponse({"capacity": 0 if waiting else min(100, count)})
     except (ValueError, RuntimeError, json.JSONDecodeError) as error:
         return _internal_error_response(error)
@@ -90,6 +91,7 @@ def jira_routes():
             Route('/jira-accounts/{account_id}/collection-status', jira_collection_status, methods=['GET']),
             Route('/jira-accounts/{account_id}/options', jira_account_options, methods=['GET']),
             Route('/jira-accounts/{account_id}/test', jira_accounts, methods=['POST']),
+            Route('/jira-collections', jira_collection_records, methods=['GET']),
             Route('/jira-collections', jira_collection, methods=['POST']),
             Route('/jira-collections/{request_id}', jira_collection, methods=['GET', 'DELETE']),
             Route('/jira-reservations', jira_reservation, methods=['POST']),
@@ -98,6 +100,18 @@ def jira_routes():
             Route("/jira-runs", jira_runs, methods=["GET"]),
             Route("/jira-runs/{workflow_id}", jira_run_detail, methods=["GET"]),
             Route("/jira-capacity", jira_capacity, methods=["POST"])]
+
+
+async def jira_collection_records(request):
+    from workflow_gateway import _database_call, _internal_error_response
+    from jira_pool import collection_records
+    params = request.query_params
+    try:
+        return JSONResponse(await _database_call(collection_records, request.app.state.gateway.store,
+            params.get('groupId', ''), params.get('sopId', ''), params.get('kind', 'poll'),
+            int(params.get('page', '1')), int(params.get('pageSize', '10'))))
+    except (ValueError, RuntimeError) as error:
+        return _internal_error_response(error)
 
 
 async def jira_collection(request):
@@ -199,8 +213,11 @@ async def jira_statistics(request):
     from jira_statistics import statistics
     try:
         q = request.query_params
+        by_sop = q.get('bySop', 'false')
+        if by_sop not in ('true', 'false'):
+            raise ValueError('SOP 统计参数无效。')
         return JSONResponse(await _database_call(statistics, request.app.state.gateway.store,
-            q.get('groupId', ''), q.get('project', ''), items=request.url.path.endswith('/items'),
+            q.get('groupId', ''), q.get('project', ''), items=request.url.path.endswith('/items'), by_sop=by_sop == 'true',
             sop_id=q.get('sopId', ''), category=q.get('category', ''), developer=q.get('developer', ''),
             before=int(q['before']) if 'before' in q else None,
             page=int(q['page']) if 'page' in q else None, limit=int(q.get('pageSize', '50'))))
