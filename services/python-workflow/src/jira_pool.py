@@ -452,7 +452,57 @@ def collection_records(store, group_id, sop_id, kind, page, limit):
     return {**pagination, 'items': records}
 
 
-def board(store, group_id='', before=None, limit=50, project='', task='', state='', sop_id='', *, page=None, collection_page=None, collection_limit=20):
+def group_overview(db, params, projects, source_filters):
+    """从本次查询的完整工单快照统计候选来源和实际运行归属。"""
+    group_names = {g['groupId']: g['groupName'] for project in projects
+                   for g in project['executorGroups']}
+    # 无工单条件时也保留从未接到工单的组；指定 SOP 时可由采集范围确定所属组。
+    for row in db.execute("""SELECT g.id,g.name FROM agent_groups g WHERE g.deleted_at IS NULL
+            AND (:group_id='' OR g.id=:group_id) AND (g.id=:group_id OR
+                (:project='' AND :task='' AND (:sop_id='' OR EXISTS (
+                    SELECT 1 FROM jira_polling_scopes s WHERE s.group_id=g.id AND s.sop_id=:sop_id))))""", params):
+        group_names[row['id']] = row['name']
+
+    pending = defaultdict(list)
+    # 同一候选经多轮采集或多个任务命中同一 SOP 时只计一次。跨 SOP 的候选只计一次总数。
+    counts = db.execute(f"""WITH candidates AS (
+        SELECT c.group_id,c.sop_id,c.sop_name,b.server_key,b.issue_key,
+            MAX(COALESCE(c.finished_at,c.created_at)) AS collected_at
+        FROM filtered_jira_issues b JOIN jira_pool_items p USING(server_key,issue_key)
+        JOIN jira_collections c ON c.request_id=p.request_id
+        WHERE b.state='pending' AND p.state='pending' AND c.state='ready' AND {source_filters}
+            AND (:sop_id='' OR c.sop_id IS NULL OR c.sop_id=:sop_id)
+        GROUP BY c.group_id,c.sop_id,b.server_key,b.issue_key
+    ), ranked AS (
+        SELECT *,ROW_NUMBER() OVER (PARTITION BY server_key,issue_key ORDER BY group_id,sop_id) AS position
+        FROM candidates
+    ) SELECT group_id,sop_id,sop_name,COUNT(*) AS count,SUM(position=1) AS unique_count,
+        MAX(collected_at) FROM ranked GROUP BY group_id,sop_id ORDER BY sop_name,sop_id""", params)
+    pending_total = 0
+    for row in counts:
+        pending[row['group_id']].append({'sopId': row['sop_id'], 'sopName': row['sop_name'], 'count': row['count']})
+        pending_total += row['unique_count']
+
+    running = defaultdict(list)
+    for row in db.execute("""SELECT a.group_id,g.name AS group_name,b.issue_key,b.workflow_id,
+            s.sop_name,a.executor_id,e.remark FROM filtered_jira_issues b
+        LEFT JOIN workflow_allocations a USING(workflow_id)
+        LEFT JOIN agent_groups g ON g.id=a.group_id
+        LEFT JOIN registered_agents e ON e.id=a.executor_id
+        LEFT JOIN workflow_sop_context s USING(workflow_id)
+        WHERE b.run_status='running' AND (:group_id='' OR a.group_id=:group_id)
+        ORDER BY b.server_key,b.issue_key""", params):
+        group = row['group_id']
+        group_names[group] = row['group_name']
+        running[group].append({'issueKey': row['issue_key'], 'workflowId': row['workflow_id'],
+                               'sopName': row['sop_name'], 'executorId': row['executor_id'],
+                               'executorRemark': row['remark']})
+    groups = [{'groupId': group, 'groupName': name, 'pendingSops': pending[group], 'runs': running[group]}
+              for group, name in sorted(group_names.items(), key=lambda item: (not item[1], item[1] or '', item[0] or ''))]
+    return {'pending': pending_total, 'groups': groups}
+
+
+def board(store, group_id='', before=None, limit=50, project='', task='', state='', sop_id='', *, page=None, collection_page=None, collection_limit=20, include_collections=True):
     if sop_id:
         uuid.UUID(sop_id)
     from workflow_monitor import public_text
@@ -530,10 +580,14 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
             w.termination_json,h.started_at,
             EXISTS (SELECT 1 FROM workflow_machine_claims m WHERE m.workflow_id=w.workflow_id)
                 AND w.status IN ('completed','failed','cancelled') AS stop_pending,
-            (SELECT kind FROM workflow_advance_gates g WHERE g.workflow_id=w.workflow_id
-                AND g.status IN ('pending','held') ORDER BY g.created_at DESC LIMIT 1) AS waitingFor
+            json_extract(gate.business_result_json,'$.reasonCategory') AS waitingCategory,
+            CASE WHEN json_extract(gate.business_result_json,'$.reasonCategory')='external_condition_limited'
+                 THEN json_extract(gate.business_result_json,'$.reason') END AS waitingReason, gate.kind AS waitingFor
         FROM current_items r LEFT JOIN workflows w ON w.workflow_id=r.current_workflow_id
         LEFT JOIN jira_execution_history h ON h.workflow_id=w.workflow_id
+        LEFT JOIN workflow_advance_gates gate ON gate.rowid=(
+            SELECT g.rowid FROM workflow_advance_gates g WHERE g.workflow_id=w.workflow_id
+            AND g.status IN ('pending','held') ORDER BY g.created_at DESC LIMIT 1)
     )
     SELECT b.* FROM board_items b
     WHERE (:project='' OR b.issue_key=:project COLLATE NOCASE
@@ -558,8 +612,10 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
         params['offset'] = offset
         rows = db.execute('''SELECT * FROM filtered_jira_issues WHERE (:before IS NULL OR id<:before)
             ORDER BY id DESC LIMIT :limit OFFSET :offset''', params).fetchall()
-        collections, collection_pagination = collection_page_rows(
-            db, group_id, sop_id, collection_page, collection_limit if collection_page is not None else 50, 'all')
+        collections, collection_pagination = [], {}
+        if include_collections:
+            collections, collection_pagination = collection_page_rows(
+                db, group_id, sop_id, collection_page, collection_limit if collection_page is not None else 50, 'all')
         project_rows = db.execute('''SELECT substr(issue_key,1,instr(issue_key,'-')-1) AS project,
             MAX(collected_at) AS lastCollectedAt,
             SUM(CASE WHEN state='pending' THEN 1 ELSE 0 END) AS pending,
@@ -608,7 +664,8 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
                 item['people'] = json.loads(people_value)
             termination = json.loads(item.pop('termination_json') or '{}')
             item['outcome'] = termination.get('outcome')
-            item['reason'] = public_text(termination.get('reason'))
+            item['reasonCategory'] = termination.get('reasonCategory', item.pop('waitingCategory'))
+            item['reason'] = public_text(termination.get('reason', item.pop('waitingReason')))
             item['stop_pending'] = bool(item['stop_pending'])
             item['sources'] = [dict(source) for source in db.execute('''SELECT taskId,groupId,name,sopId,sopName FROM (
                 SELECT c.task_id AS taskId,c.group_id AS groupId,c.name,c.sop_id AS sopId,c.sop_name AS sopName,
@@ -644,7 +701,9 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
             from workflow_jira import execution_result
             item['executionResult'] = execution_result(db, item['workflow_id'])
             items.append(item)
-        return {**pagination, 'collectionPagination': collection_pagination, 'sops': [], 'projects': list(projects.values()), 'items': items, 'collections': collections,
+        return {**pagination, 'collectionPagination': collection_pagination, 'sops': [],
+                'groupOverview': group_overview(db, params, projects.values(), source_filters),
+                'projects': list(projects.values()), 'items': items, 'collections': collections,
                 'nextCursor': rows[limit - 1]['id'] if len(rows) > limit else None}
 
 
@@ -703,12 +762,16 @@ def execution_history(db, server, issue):
         w.finished_at AS finishedAt,w.termination_json,h.workflow_id AS tracked,
         h.started_at AS startedAt,h.previous_workflow_id AS previousWorkflowId,h.reason AS reworkReason,
         (SELECT MIN(n.started_at) FROM workflow_nodes n WHERE n.workflow_id=w.workflow_id) AS nodeStartedAt,
-        (SELECT kind FROM workflow_advance_gates g WHERE g.workflow_id=w.workflow_id
-            AND g.status IN ('pending','held') ORDER BY g.created_at DESC LIMIT 1) AS waitingFor,
+        json_extract(gate.business_result_json,'$.reasonCategory') AS waitingCategory,
+            CASE WHEN json_extract(gate.business_result_json,'$.reasonCategory')='external_condition_limited'
+                 THEN json_extract(gate.business_result_json,'$.reason') END AS waitingReason, gate.kind AS waitingFor,
         EXISTS (SELECT 1 FROM workflow_machine_claims m WHERE m.workflow_id=w.workflow_id)
             AND w.status IN ('completed','failed','cancelled') AS stopPending
         FROM workflow_jira_runs j JOIN workflows w USING(workflow_id)
         LEFT JOIN jira_execution_history h USING(workflow_id)
+        LEFT JOIN workflow_advance_gates gate ON gate.rowid=(
+            SELECT g.rowid FROM workflow_advance_gates g WHERE g.workflow_id=w.workflow_id
+            AND g.status IN ('pending','held') ORDER BY g.created_at DESC LIMIT 1)
         WHERE j.server_key=? AND j.issue_key=? AND (h.workflow_id IS NOT NULL OR EXISTS (
             SELECT 1 FROM workflow_nodes n WHERE n.workflow_id=w.workflow_id AND n.job_id IS NOT NULL))
         ORDER BY COALESCE(h.started_at,(SELECT MIN(n.started_at) FROM workflow_nodes n
@@ -722,7 +785,8 @@ def execution_history(db, server, issue):
         entry['startedAt'] = entry['startedAt'] or entry.pop('nodeStartedAt')
         entry.pop('nodeStartedAt', None)
         entry['outcome'] = termination.get('outcome')
-        entry['reason'] = public_text(termination.get('reason'))
+        entry['reasonCategory'] = termination.get('reasonCategory', entry.pop('waitingCategory'))
+        entry['reason'] = public_text(termination.get('reason', entry.pop('waitingReason')))
         entry['reworkReason'] = public_text(entry['reworkReason'])
         entry['stopPending'] = bool(entry['stopPending'])
         from workflow_allocation import snapshot

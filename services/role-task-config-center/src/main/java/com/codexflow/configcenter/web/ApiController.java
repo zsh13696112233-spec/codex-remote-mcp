@@ -5,6 +5,7 @@ import com.codexflow.configcenter.domain.ConfigService;
 import com.codexflow.configcenter.dto.RoleSaveRequest;
 import com.codexflow.configcenter.dto.RoleSummary;
 import com.codexflow.configcenter.dto.SopSaveRequest;
+import com.codexflow.configcenter.dto.SopSummary;
 import com.codexflow.configcenter.dto.TaskDefinitionSaveRequest;
 import jakarta.validation.Valid;
 import java.util.List;
@@ -81,6 +82,11 @@ public class ApiController {
       @RequestParam(name = "q", defaultValue = "") String query,
       @RequestParam(defaultValue = "") String groupId) {
     return service.listSops(query, groupId);
+  }
+
+  @GetMapping("/sops/summaries")
+  public List<SopSummary> sopSummaries() {
+    return service.listSopSummaries();
   }
 
   /** 根据 ID 查询一个包含完整步骤的 SOP。 */

@@ -61,9 +61,8 @@ test('Jira status defaults to pending and is editable after reload',()=>{
   assert.equal(run('sopPayload().jira.jql'),'project = "产品研发 A" AND status = 10205 AND assignee = currentUser() AND "处理角色" = "Planner" AND issuetype = "sub-bug"');
   assert.equal(run('sopPayload().jira.connectionId'),'central');
   const html=run('workflowInspectorHtml()');
-  assert.match(html,/data-sop-field="jiraProject"/);
-  assert.match(html,/data-jira-menu="jiraStatus"/);
-  assert.match(html,/仅领取所选账号负责的工单/);
+  assert.match(html,/编辑 Jira 领取条件/);
+  assert.match(html,/项目：\s*产品研发 A/);
   assert.doesNotMatch(html,/data-sop-field="jiraJql"/);
   run("setDraft({...sopPayload(),id:'saved'})");
   assert.equal(run('state.sop.draft.jiraProject'),'产品研发 A');
@@ -240,6 +239,27 @@ test('role refresh requests the directory and roles together and counts empty gr
   await refresh;
   assert.ok(nodes.get('#groupFilter').innerHTML.includes('乙组</span><small>1</small>'));
   assert.match(nodes.get('#content').innerHTML,/已改组角色/);
+});
+
+test('SOP editor reads summaries and opens only the selected group detail',async()=>{
+  const {run,nodes,context}=fixture('?groupId=b');
+  run("state.page='sops'");
+  const reads=pendingPageReads(context);
+  const pending=run('render()');
+  assert.deepEqual([...reads.keys()].sort(),['/api/agent-groups','/api/roles','/api/sops/summaries']);
+  reads.get('/api/agent-groups')({groups:[{id:'a',name:'甲组'},{id:'b',name:'乙组'}]});
+  reads.get('/api/sops/summaries')([{id:'other',groupId:'a'}, {id:'one',name:'选中流程',groupId:'b',enabled:true,stepCount:2}]);
+  reads.get('/api/roles')([]);
+  await new Promise(setImmediate);
+  assert.ok(reads.has('/api/sops/one'));
+  assert.ok(!reads.has('/api/sops/other'));
+  reads.get('/api/sops/one')({id:'one',groupId:'b',name:'选中流程',steps:[{displayName:'第一步'},{displayName:'第二步'}]});
+  await pending;
+  assert.match(nodes.get('#content').innerHTML,/第二步/);
+  assert.match(nodes.get('#content').innerHTML,/2 个步骤/);
+  assert.match(nodes.get('#groupFilter').innerHTML,/乙组<\/span><small>1<\/small>/);
+  run('state.sop.draft.steps=[];discardSopChanges()');
+  assert.equal(run('state.sop.draft.steps.length'),2);
 });
 
 test('switching to overview ignores late role and group responses',async()=>{

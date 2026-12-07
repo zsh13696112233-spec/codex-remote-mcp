@@ -242,12 +242,13 @@ body:has(#machineDetails[open]) { overflow:hidden; }
 .jira-metrics>div>span { display:inline; font-size:12px; color:#778093; }
 .jira-metrics>div>strong { display:inline; margin-left:10px; color:#465568; font-size:18px; font-weight:650; font-variant-numeric:tabular-nums; }
 .jira-metrics>div:nth-child(2)>strong { color:var(--p); }
-.jira-project-list { grid-column:1/-1; }
+.jira-project-list { grid-column:1/-1; min-width:0; }
 .jira-project-list summary { cursor:pointer; font-size:12px; color:#778093; }
-.jira-project-list p { display:flex; align-items:baseline; flex-wrap:wrap; gap:8px 18px; margin:10px 0 0; font-size:12px; color:#778093; }
-.jira-project-list p strong { color:#596177; font-weight:500; }
-.jira-project-groups { display:grid; gap:4px; margin:4px 0 0 16px; color:#778093; font-size:12px; }
-.jira-project-list small { margin-left:auto; color:#8791a3; }
+.jira-group-overview { width:100%; min-width:520px; margin-top:8px; border-collapse:collapse; background:white; color:#465568; font-size:13px; }
+.jira-group-overview th,.jira-group-overview td { padding:8px 12px; border-bottom:1px solid #eeeff5; text-align:left; overflow-wrap:anywhere; }
+.jira-group-overview th { font-weight:600; }
+.jira-group-overview thead { background:#f1f3f8; }
+.jira-group-overview small { display:block; color:#778093; }
 .jira-view-tabs { display:flex; gap:24px; padding:0 24px; border-bottom:1px solid #eeeff5; }
 .jira-view-tabs button { position:relative; padding:16px 2px; border:0; border-radius:0; background:transparent; color:#778093; font-size:13px; white-space:nowrap; }
 .jira-view-tabs button[aria-pressed=true] { color:var(--p); font-weight:650; }
@@ -321,7 +322,6 @@ tr[data-account-record] { cursor:pointer; }
   .jira-refresh-actions>span { display:none; }
   .jira-metrics { gap:12px; }
   .jira-metrics>div { padding-left:12px; }
-  .jira-project-list small { margin-left:0; }
   .jira-catalog .jira-pool-filters label,.jira-catalog .jira-pool-filters label:first-child,.jira-catalog .jira-pool-filters label:nth-child(2) { flex:1 1 140px; }
   .jira-catalog .jira-pool-filters .actions { flex-basis:100%; }
   .jira-section-heading { align-items:baseline; flex-wrap:wrap; }
@@ -458,7 +458,7 @@ body:has(#jiraBlockedReason[open]) { overflow:hidden; }
 /* Jira 结果统计独立布局，不继承运行台账的固定列宽。 */
 #jiraStatistics .jira-stats-note { margin:12px 0; color:#8791a3; font-size:12px; line-height:1.8; }
 #jiraStatistics .jira-stats-updated { margin:12px 0 16px; color:#8791a3; font-size:12px; }
-.jira-stats-metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:16px; margin:0 0 28px; }
+.jira-stats-metrics { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:16px; margin:0 0 28px; }
 .jira-stat-card { min-width:0; padding:20px 22px; border:1px solid #e8e9f0; border-radius:12px; background:#f8f9fc; color:#465568; }
 .jira-stat-card>span { display:block; font-size:13px; font-weight:500; }
 .jira-stat-card>strong { display:block; margin:12px 0 8px; font-size:32px; line-height:1.2; font-weight:650; font-variant-numeric:tabular-nums; letter-spacing:-.6px; }

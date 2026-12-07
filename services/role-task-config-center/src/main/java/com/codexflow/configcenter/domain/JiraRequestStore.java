@@ -35,11 +35,14 @@ public class JiraRequestStore {
     this.launches = launches;
   }
 
-  private ObjectNode spec(String taskId) {
-    var task = tasks.findForUpdate(taskId).orElseThrow(() -> new NotFoundFailure("任务不存在。"));
+  private TaskDefinitionEntity lockTask(String taskId) {
+    return tasks.findForUpdate(taskId).orElseThrow(() -> new NotFoundFailure("任务不存在。"));
+  }
+
+  private ObjectNode spec(TaskDefinitionEntity task) {
     if (task.deleted || !task.enabled || task.sop.deleted || !task.sop.enabled)
       throw new ConflictFailure("任务或 SOP 已停用。");
-    ObjectNode value = runs.jiraSchedulingSpec(taskId);
+    ObjectNode value = runs.jiraSchedulingSpec(task.id);
     if (value == null) throw new ConflictFailure("任务已关闭 Jira 领取。");
     value.remove("workflowId");
     return value;
@@ -52,6 +55,8 @@ public class JiraRequestStore {
             taskId);
     if (rows.isEmpty()) throw new ConflictFailure("定时规则已停止。");
     var row = rows.get(0);
+    // 时段规则的版本在编辑时间或启停时更新，只改名称保留已排队的请求。
+    if ("window".equals(row.get("mode"))) return (String) row.get("window_revision");
     // 调度游标和历史检查状态不是配置版本。保留旧检查配置列参与快照比较，
     // 避免升级后使已有待派发请求失效；这些列不再控制执行。
     for (String key :
@@ -61,6 +66,10 @@ public class JiraRequestStore {
             "dispatch_token",
             "dispatch_expires_at",
             "resource_pending",
+            "window_run_id",
+            "window_start",
+            "window_end",
+            "window_revision",
             "last_check_at",
             "last_check_status",
             "last_check_reason")) row.remove(key);
@@ -108,10 +117,11 @@ public class JiraRequestStore {
   public ObjectNode enqueue(String taskId, String source, String token, String debugExecutorId) {
     jdbc.queryForObject(
         "SELECT id FROM codex_group_write_lock WHERE id=1 FOR UPDATE", Integer.class);
-    ObjectNode value = spec(taskId);
+    ObjectNode value = spec(lockTask(taskId));
     String scheduleValue = null;
+    Instant windowEnd = null;
     if (source.equals("schedule")) {
-      schedules.consumeForJiraPool(taskId, token);
+      windowEnd = schedules.consumeForJiraPool(taskId, token);
       scheduleValue = schedule(taskId);
     }
     if (!source.equals("schedule")) {
@@ -132,7 +142,17 @@ public class JiraRequestStore {
     }
     if (debugExecutorId != null) runs.selectDebugExecutor(value, debugExecutorId);
     String snapshotId = snapshot(value);
-    if (scheduleValue != null) {
+    if (windowEnd != null) {
+      // 同一时段内持续推进当前批次，等待机器或预约期间不堆积新请求。
+      var pending =
+          jdbc.queryForList(
+              "SELECT id,schedule_json FROM codex_jira_requests WHERE task_definition_id=? AND source='schedule' AND window_ends_at=? AND spec_snapshot_id=? AND state IN ('pending','waiting','dispatching') ORDER BY created_at",
+              taskId,
+              Timestamp.from(windowEnd),
+              snapshotId);
+      for (var row : pending)
+        if (scheduleValue.equals(row.get("schedule_json"))) return status(row.get("id").toString());
+    } else if (scheduleValue != null) {
       var waiting =
           jdbc.queryForList(
               "SELECT id,schedule_json FROM codex_jira_requests WHERE task_definition_id=? AND awaiting_collection=TRUE AND spec_snapshot_id=? AND source='schedule' AND state IN ('pending','waiting') AND reservation_id IS NULL AND workflow_id IS NULL ORDER BY created_at FOR UPDATE",
@@ -144,12 +164,13 @@ public class JiraRequestStore {
     String id = UUID.randomUUID().toString();
     var now = Timestamp.from(Instant.now());
     jdbc.update(
-        "INSERT INTO codex_jira_requests(id,task_definition_id,source,spec_json,spec_snapshot_id,schedule_json,awaiting_collection,state,created_at,updated_at) VALUES(?,?,?,'{}',?,?,?,'pending',?,?)",
+        "INSERT INTO codex_jira_requests(id,task_definition_id,source,spec_json,spec_snapshot_id,schedule_json,window_ends_at,awaiting_collection,state,created_at,updated_at) VALUES(?,?,?,'{}',?,?,?,?,'pending',?,?)",
         id,
         taskId,
         source,
         snapshotId,
         scheduleValue,
+        windowEnd == null ? null : Timestamp.from(windowEnd),
         scheduleValue != null,
         now,
         now);
@@ -203,6 +224,8 @@ public class JiraRequestStore {
             .put("source", r.get("source").toString())
             .put("state", r.get("state").toString())
             .put("reason", r.get("reason").toString());
+    if (r.get("window_ends_at") instanceof Timestamp deadline)
+      out.put("windowEndsAt", deadline.toInstant().toString());
     out.set("spec", requestSpec(r));
     if (r.get("reservation_id") != null)
       out.put("reservationId", r.get("reservation_id").toString());
@@ -231,15 +254,37 @@ public class JiraRequestStore {
   }
 
   @Transactional
-  public void validate(String id) {
-    var r = jdbc.queryForMap("SELECT * FROM codex_jira_requests WHERE id=? FOR UPDATE", id);
+  public void validate(String id, String taskId) {
+    var task = lockTask(taskId);
+    validate(lockedRequest(id, taskId), task);
+  }
+
+  // 入队、校验和建运行均先锁任务再锁请求，避免定时入队与派发相互等待。
+  private Map<String, Object> lockedRequest(String id, String taskId) {
+    return jdbc.queryForMap(
+        "SELECT * FROM codex_jira_requests WHERE id=? AND task_definition_id=? FOR UPDATE",
+        id,
+        taskId);
+  }
+
+  private void validate(Map<String, Object> r, TaskDefinitionEntity task) {
+    checkWindow(r);
     ObjectNode frozen = (ObjectNode) requestSpec(r);
     frozen.remove("debugExecutorId");
-    if (!frozen.equals(spec(r.get("task_definition_id").toString())))
-      throw new ConflictFailure("任务配置已变化，旧待办停止派发。");
-    if (r.get("schedule_json") != null
-        && !r.get("schedule_json").equals(schedule(r.get("task_definition_id").toString())))
+    if (!frozen.equals(spec(task))) throw new ConflictFailure("任务配置已变化，旧待办停止派发。");
+    if (r.get("schedule_json") != null && !r.get("schedule_json").equals(schedule(task.id)))
       throw new ConflictFailure("定时配置已变化，旧待办停止派发。");
+  }
+
+  public static final class WindowEnded extends ConflictFailure {
+    WindowEnded() {
+      super("本次定时时段已结束，停止派发。");
+    }
+  }
+
+  private static void checkWindow(Map<String, Object> request) {
+    Timestamp deadline = (Timestamp) request.get("window_ends_at");
+    if (deadline != null && !deadline.toInstant().isAfter(Instant.now())) throw new WindowEnded();
   }
 
   public void collectionReady(String id) {
@@ -272,11 +317,10 @@ public class JiraRequestStore {
   }
 
   @Transactional
-  public TaskLaunchStore.LaunchReservation prepare(String id, ObjectNode binding) {
-    var r = jdbc.queryForMap("SELECT * FROM codex_jira_requests WHERE id=? FOR UPDATE", id);
-    if (r.get("workflow_id") == null) validate(id);
-    String taskId = r.get("task_definition_id").toString();
-    var task = tasks.findForUpdate(taskId).orElseThrow();
+  public TaskLaunchStore.LaunchReservation prepare(String id, String taskId, ObjectNode binding) {
+    var task = lockTask(taskId);
+    var r = lockedRequest(id, taskId);
+    if (r.get("workflow_id") == null) validate(r, task);
     PreparedRun prepared =
         r.get("workflow_id") == null
             ? launches
@@ -287,6 +331,8 @@ public class JiraRequestStore {
                     requestSpec(r).path("debugExecutorId").asText(null))
                 .prepared()
             : runs.getPrepared(r.get("workflow_id").toString());
+    // 预约和建单可能跨过截止点。在事务内复核，超时则连同新运行一起回滚。
+    if (r.get("workflow_id") == null) checkWindow(r);
     jdbc.update(
         "UPDATE codex_jira_requests SET workflow_id=? WHERE id=?", prepared.workflowId(), id);
     return new TaskLaunchStore.LaunchReservation(

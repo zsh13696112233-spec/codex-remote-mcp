@@ -388,7 +388,7 @@ public class WorkflowRunStore {
     }
     ObjectNode root = json.newObject();
     root.put("workflowId", workflowId);
-    root.put("resultProtocolVersion", "automatic".equals(task.sop.advanceMode) ? 3 : 5);
+    root.put("resultProtocolVersion", "automatic".equals(task.sop.advanceMode) ? 6 : 7);
     root.put("taskDefinitionId", task.id);
     root.put("sopId", task.sop.id);
     root.put("sopName", task.sop.name);

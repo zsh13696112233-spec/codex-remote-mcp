@@ -42,7 +42,10 @@ public class TaskScheduleStore {
       Instant next,
       String token,
       Instant expires,
-      boolean resourcePending) {}
+      boolean resourcePending,
+      String start,
+      String end,
+      String lastRun) {}
 
   private List<Rule> rules(String suffix, Object... args) {
     return jdbc.query(
@@ -58,7 +61,10 @@ public class TaskScheduleStore {
                 rs.getTimestamp("next_at") == null ? null : rs.getTimestamp("next_at").toInstant(),
                 rs.getString("dispatch_token"),
                 instant(rs.getTimestamp("dispatch_expires_at")),
-                rs.getBoolean("resource_pending")),
+                rs.getBoolean("resource_pending"),
+                rs.getString("window_start"),
+                rs.getString("window_end"),
+                rs.getString("window_run_id")),
         args);
   }
 
@@ -91,10 +97,12 @@ public class TaskScheduleStore {
     return jdbc.query(
         """
         SELECT r.id, r.name, r.mode, r.daily_time, r.interval_minutes, r.enabled, r.next_at,
-               r.resource_pending, t.id AS task_id, t.name AS task_name, t.group_id,
+               r.resource_pending, r.window_start, r.window_end, w.status AS window_status,
+               w.submitted_at AS window_submitted_at, t.id AS task_id, t.name AS task_name, t.group_id,
                s.id AS sop_id, s.name AS sop_name, s.group_id AS sop_group_id,
                (t.enabled AND NOT t.deleted AND s.enabled AND NOT s.deleted) AS active
         FROM codex_task_schedules r
+        LEFT JOIN codex_sop_task_runs w ON w.workflow_id=r.window_run_id
         JOIN codex_sop_task_definitions t ON t.id=r.task_definition_id
         JOIN codex_sop_sops s ON s.id=t.sop_id
         """
@@ -118,6 +126,18 @@ public class TaskScheduleStore {
           row.put("sopName", rs.getString("sop_name"));
           row.put("mode", rs.getString("mode"));
           row.put("dailyTime", rs.getString("daily_time"));
+          row.put("windowStart", rs.getString("window_start"));
+          row.put("windowEnd", rs.getString("window_end"));
+          if (enabled && rs.getString("window_status") != null) {
+            Instant now = Instant.now();
+            var window = Window.at(rs.getString("window_start"), rs.getString("window_end"), now);
+            if (window.open(now)
+                && window.stopped(
+                    rs.getString("window_status"), rs.getTimestamp("window_submitted_at"))) {
+              row.put("windowPaused", true);
+              next = window.nextOpening();
+            }
+          }
           row.put("intervalMinutes", rs.getObject("interval_minutes"));
           row.put("enabled", enabled);
           row.put("available", available);
@@ -150,48 +170,62 @@ public class TaskScheduleStore {
       throw new ConflictFailure("该任务已有定时配置，请编辑现有配置。");
     String time = null;
     Integer minutes = null;
+    String start = null, end = null;
     if ("daily".equals(b.mode())) {
-      if (b.dailyTime() == null || !b.dailyTime().matches("([01]\\d|2[0-3]):[0-5]\\d"))
-        throw new IllegalArgumentException("请填写每天执行时间（HH:mm）。");
+      if (!validTime(b.dailyTime())) throw new IllegalArgumentException("请填写每天执行时间（HH:mm）。");
       time = b.dailyTime();
     } else if ("interval".equals(b.mode())) {
       minutes = b.intervalMinutes();
       if (minutes == null || minutes < 1 || minutes > 1440)
         throw new IllegalArgumentException("间隔分钟数必须在 1 到 1440 之间。");
-    } else throw new IllegalArgumentException("请选择每天定时或分钟间隔。");
+    } else if ("window".equals(b.mode())) {
+      start = b.windowStart();
+      end = b.windowEnd();
+      if (!validTime(start) || !validTime(end) || start.equals(end))
+        throw new IllegalArgumentException("请填写有效且不同的开始和结束时间（HH:mm）。");
+    } else throw new IllegalArgumentException("请选择有效的定时模式。");
     boolean changed =
         old == null
             || !old.mode().equals(b.mode())
             || !Objects.equals(old.time(), time)
             || !Objects.equals(old.minutes(), minutes)
+            || !Objects.equals(old.start(), start)
+            || !Objects.equals(old.end(), end)
             || old.enabled() != b.enabled();
     Instant next =
-        !b.enabled() ? null : changed ? next(b.mode(), time, minutes, Instant.now()) : old.next();
+        !b.enabled()
+            ? null
+            : changed ? next(b.mode(), time, minutes, start, end, Instant.now()) : old.next();
     String key = id == null ? UUID.randomUUID().toString() : id;
     if (old == null)
       jdbc.update(
-          "INSERT INTO codex_task_schedules (id,name,task_definition_id,mode,daily_time,interval_minutes,enabled,next_at) VALUES (?,?,?,?,?,?,?,?)",
+          "INSERT INTO codex_task_schedules (id,name,task_definition_id,mode,daily_time,interval_minutes,window_start,window_end,enabled,next_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
           key,
           b.name().trim(),
           task.id,
           b.mode(),
           time,
           minutes,
+          start,
+          end,
           b.enabled(),
           stamp(next));
     else
       jdbc.update(
-          "UPDATE codex_task_schedules SET name=?,mode=?,daily_time=?,interval_minutes=?,enabled=?,next_at=? WHERE id=?",
+          "UPDATE codex_task_schedules SET name=?,mode=?,daily_time=?,interval_minutes=?,window_start=?,window_end=?,enabled=?,next_at=? WHERE id=?",
           b.name().trim(),
           b.mode(),
           time,
           minutes,
+          start,
+          end,
           b.enabled(),
           stamp(next),
           key);
     if (changed)
       jdbc.update(
-          "UPDATE codex_task_schedules SET resource_pending=FALSE,dispatch_pending=FALSE,dispatch_token=NULL,dispatch_expires_at=NULL WHERE id=?",
+          "UPDATE codex_task_schedules SET window_run_id=NULL,window_revision=?,resource_pending=FALSE,dispatch_pending=FALSE,dispatch_token=NULL,dispatch_expires_at=NULL WHERE id=?",
+          start == null ? null : UUID.randomUUID().toString(),
           key);
     return views("WHERE r.id=?", key).get(0);
   }
@@ -223,18 +257,16 @@ public class TaskScheduleStore {
     for (Rule r : rules("WHERE task_definition_id=? FOR UPDATE", taskId)) {
       jdbc.update(
           "UPDATE codex_task_schedules SET next_at=?,resource_pending=FALSE,dispatch_pending=FALSE WHERE id=?",
-          r.enabled() ? stamp(next(r.mode(), r.time(), r.minutes(), Instant.now())) : null,
+          r.enabled()
+              ? stamp(next(r.mode(), r.time(), r.minutes(), r.start(), r.end(), Instant.now()))
+              : null,
           r.id());
     }
   }
 
-  public void consumeForJiraPool(String taskId, String token) {
-    int count =
-        jdbc.update(
-            "UPDATE codex_task_schedules SET resource_pending=FALSE,dispatch_pending=FALSE,dispatch_token=NULL,dispatch_expires_at=NULL WHERE task_definition_id=? AND enabled=TRUE AND dispatch_pending=TRUE AND dispatch_token=?",
-            taskId,
-            token);
-    if (count != 1) throw new ConflictFailure("定时配置已变更或本次触发已失效。");
+  public Instant consumeForJiraPool(String taskId, String token) {
+    if (token == null) throw new ConflictFailure("本次定时触发已失效。");
+    return consumeDispatch(taskId, token, null);
   }
 
   public void requireEnabled(String taskId) {
@@ -242,6 +274,11 @@ public class TaskScheduleStore {
   }
 
   public void requireEnabled(String taskId, String token) {
+    consumeDispatch(taskId, token, null);
+  }
+
+  /** 在创建运行或派发请求的同一事务消费触发；时段截止时间随 Jira 请求冻结。 */
+  public Instant consumeDispatch(String taskId, String token, String workflowId) {
     Rule rule =
         rules(
                 "WHERE task_definition_id=? AND enabled=TRUE AND dispatch_pending=TRUE FOR UPDATE",
@@ -249,12 +286,21 @@ public class TaskScheduleStore {
             .stream()
             .findFirst()
             .orElseThrow(() -> new ConflictFailure("定时配置已变更或本次触发已失效，不再启动。"));
+    Instant now = Instant.now();
     if (token != null && !token.equals(rule.token())
         || rule.expires() == null
-        || !rule.expires().isAfter(Instant.now())) throw new ConflictFailure("本次定时触发已失效，不再启动。");
+        || !rule.expires().isAfter(now)) throw new ConflictFailure("本次定时触发已失效，不再启动。");
+    Instant deadline = null;
+    if ("window".equals(rule.mode())) {
+      Window window = Window.at(rule.start(), rule.end(), now);
+      if (!window.open(now)) throw new ConflictFailure("本次定时时段已结束。");
+      deadline = window.end();
+    }
     jdbc.update(
-        "UPDATE codex_task_schedules SET resource_pending=FALSE,dispatch_pending=FALSE,dispatch_token=NULL,dispatch_expires_at=NULL WHERE id=?",
+        "UPDATE codex_task_schedules SET window_run_id=?,resource_pending=FALSE,dispatch_pending=FALSE,dispatch_token=NULL,dispatch_expires_at=NULL WHERE id=?",
+        deadline == null ? null : workflowId,
         rule.id());
+    return deadline;
   }
 
   /** 一条定时规则最多保留一次资源等待；重复 tick 不累计启动次数。 */
@@ -286,7 +332,45 @@ public class TaskScheduleStore {
     return value == null ? null : Timestamp.from(value);
   }
 
-  private static Instant next(String mode, String time, Integer minutes, Instant now) {
+  private static boolean validTime(String time) {
+    return time != null && time.matches("([01]\\d|2[0-3]):[0-5]\\d");
+  }
+
+  /** 返回正在进行或即将开始的北京时间段，结束点属于时段外。 */
+  private record Window(Instant start, Instant end) {
+    static Window at(String start, String end, Instant now) {
+      ZonedDateTime local = now.atZone(ZONE);
+      ZonedDateTime opening = local.toLocalDate().atTime(LocalTime.parse(start)).atZone(ZONE);
+      if (opening.isAfter(local)) opening = opening.minusDays(1);
+      ZonedDateTime closing = opening.toLocalDate().atTime(LocalTime.parse(end)).atZone(ZONE);
+      if (!closing.isAfter(opening)) closing = closing.plusDays(1);
+      if (!closing.isAfter(local)) {
+        opening = opening.plusDays(1);
+        closing = closing.plusDays(1);
+      }
+      return new Window(opening.toInstant(), closing.toInstant());
+    }
+
+    boolean open(Instant now) {
+      return !now.isBefore(start);
+    }
+
+    Instant nextOpening() {
+      return start.atZone(ZONE).plusDays(1).toInstant();
+    }
+
+    boolean stopped(String status, Timestamp submitted) {
+      return List.of("failed", "submit_failed", "cancelled").contains(status)
+          && !submitted.toInstant().isBefore(start);
+    }
+  }
+
+  private static Instant next(
+      String mode, String time, Integer minutes, String start, String end, Instant now) {
+    if ("window".equals(mode)) {
+      Window window = Window.at(start, end, now);
+      return window.open(now) ? now : window.start();
+    }
     if ("interval".equals(mode)) return now.plus(minutes, ChronoUnit.MINUTES);
     ZonedDateTime candidate =
         now.atZone(ZONE).toLocalDate().atTime(LocalTime.parse(time)).atZone(ZONE);
@@ -319,34 +403,88 @@ public class TaskScheduleStore {
             stamp(now.toInstant()),
             stamp(now.toInstant()))) {
       if (claimed.size() >= limit) break;
-      Instant future;
-      if (r.next().isAfter(now.toInstant())) future = r.next();
-      else if ("interval".equals(r.mode())) {
-        long elapsed = Duration.between(r.next(), now.toInstant()).toMinutes();
-        future = r.next().plus((elapsed / r.minutes() + 1) * r.minutes(), ChronoUnit.MINUTES);
-      } else future = next(r.mode(), r.time(), r.minutes(), now.toInstant());
-
       TaskDefinitionEntity task = tasks.findById(r.taskId()).orElseThrow();
-      boolean ready =
+      boolean available =
           task.groupId != null
               && task.groupId.equals(task.sop.groupId)
               && !task.deleted
               && task.enabled
               && !task.sop.deleted
-              && task.sop.enabled
+              && task.sop.enabled;
+      if ("window".equals(r.mode())) {
+        claimWindow(r, now.toInstant(), task, available, claimed);
+        continue;
+      }
+      Instant future;
+      if (r.next().isAfter(now.toInstant())) future = r.next();
+      else if ("interval".equals(r.mode())) {
+        long elapsed = Duration.between(r.next(), now.toInstant()).toMinutes();
+        future = r.next().plus((elapsed / r.minutes() + 1) * r.minutes(), ChronoUnit.MINUTES);
+      } else future = next(r.mode(), r.time(), r.minutes(), r.start(), r.end(), now.toInstant());
+
+      boolean ready =
+          available
               && (r.resourcePending()
                   || Duration.between(r.next(), now.toInstant()).compareTo(Duration.ofMinutes(1))
                       <= 0);
-      String token = ready ? UUID.randomUUID().toString() : null;
-      jdbc.update(
-          "UPDATE codex_task_schedules SET resource_pending=FALSE,next_at=?,dispatch_pending=?,dispatch_token=?,dispatch_expires_at=? WHERE id=?",
-          stamp(future),
-          ready,
-          token,
-          ready ? stamp(Instant.now().plusSeconds(150)) : null,
-          r.id());
-      if (ready) claimed.add(new Dispatch(r.taskId(), token, task.groupId));
+      recordClaim(r, task.groupId, ready, future, Instant.now().plusSeconds(150), claimed);
     }
     return claimed;
+  }
+
+  private void claimWindow(
+      Rule rule,
+      Instant now,
+      TaskDefinitionEntity task,
+      boolean available,
+      List<Dispatch> claimed) {
+    Window window = Window.at(rule.start(), rule.end(), now);
+    boolean ready = available && window.open(now);
+    Instant nextScan = now.plusSeconds(30);
+    Instant future =
+        !window.open(now)
+            ? window.start()
+            : nextScan.isBefore(window.end()) ? nextScan : window.nextOpening();
+    if (ready && rule.lastRun() != null) {
+      var run =
+          jdbc.queryForMap(
+              "SELECT status, submitted_at FROM codex_sop_task_runs WHERE workflow_id=?",
+              rule.lastRun());
+      String status = (String) run.get("status");
+      Timestamp submitted = (Timestamp) run.get("submitted_at");
+      if (window.stopped(status, submitted)) {
+        ready = false;
+        future = window.nextOpening();
+      } else if (!submitted.toInstant().isBefore(window.start()) && !"completed".equals(status))
+        ready = false;
+    }
+    if (task.sop.jiraJql == null
+        && (task.activeWorkflowId != null || task.dingtalkActiveWorkflowId != null)) ready = false;
+    Instant expiry = now.plusSeconds(150);
+    recordClaim(
+        rule,
+        task.groupId,
+        ready,
+        future,
+        expiry.isBefore(window.end()) ? expiry : window.end(),
+        claimed);
+  }
+
+  private void recordClaim(
+      Rule r,
+      String groupId,
+      boolean ready,
+      Instant future,
+      Instant expiry,
+      List<Dispatch> claimed) {
+    String token = ready ? UUID.randomUUID().toString() : null;
+    jdbc.update(
+        "UPDATE codex_task_schedules SET resource_pending=FALSE,next_at=?,dispatch_pending=?,dispatch_token=?,dispatch_expires_at=? WHERE id=?",
+        stamp(future),
+        ready,
+        token,
+        ready ? stamp(expiry) : null,
+        r.id());
+    if (ready) claimed.add(new Dispatch(r.taskId(), token, groupId));
   }
 }

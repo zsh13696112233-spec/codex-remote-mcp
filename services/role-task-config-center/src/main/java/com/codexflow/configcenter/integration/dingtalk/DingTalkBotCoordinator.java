@@ -761,10 +761,7 @@ class DingTalkBotCoordinator implements SmartLifecycle {
                 : DingTalkExecutionNotice.stepLabel(event, snapshot) + "：" + eventNotice(type);
         store.refreshWaitingCards(binding.workflowId(), snapshot);
         if (TERMINAL_EVENTS.contains(type) && snapshot.path("termination").isObject())
-          notice =
-              "blocked".equals(snapshot.path("termination").path("outcome").asText())
-                  ? "因阻断结束。"
-                  : "无待处理任务，已结束。";
+          notice = DingTalkResultText.terminationTitle(snapshot.path("termination")) + "。";
         if (("workflow.failed".equals(type) && DingTalkResultText.codexFailure(snapshot))
             || ("node.failed".equals(type)
                 && DingTalkResultText.CODEX_FAILURE.equals(

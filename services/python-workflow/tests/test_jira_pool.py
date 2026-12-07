@@ -54,6 +54,14 @@ class PoolTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 board(self.store, **kwargs)
 
+    def test_board_can_skip_collection_history_without_changing_pool_results(self):
+        self.batch(['TEST-1', 'TEST-2'])
+        expected = board(self.store, page=2, limit=1, collection_page=1)
+        self.assertTrue(expected['collections'])
+        with patch('jira_pool.collection_page_rows', side_effect=AssertionError('unexpected history query')):
+            actual = board(self.store, page=2, limit=1, include_collections=False)
+        self.assertEqual(actual, {**expected, 'collections': [], 'collectionPagination': {}})
+
     def test_project_executor_counts_follow_matching_source_groups_across_pages(self):
         other_group, other_sop = str(uuid.uuid4()), str(uuid.uuid4())
         self.batch(['TEST-1', 'TEST-2'])
@@ -84,6 +92,36 @@ class PoolTests(unittest.TestCase):
                 self.assertTrue(result['projects'])
                 for project in result['projects']:
                     self.assertEqual(project['executorGroups'], [expected])
+
+    def test_group_overview_counts_candidates_across_pages_and_uses_actual_allocation(self):
+        other, idle, repair, verify = (str(uuid.uuid4()) for _ in range(4))
+        request = self.batch(['TEST-7'])
+        self.bind_run(request, 'current')
+        first = self.batch(['TEST-1', 'TEST-2'])
+        duplicate = self.batch(['TEST-1'])
+        second = self.batch(['TEST-1'])
+        with self.store._connect() as db:
+            db.executemany('INSERT INTO agent_groups(id,name) VALUES(?,?)',
+                           [(self.group, 'A组'), (other, 'B组'), (idle, 'C组')])
+            db.execute("INSERT INTO workflow_allocations(workflow_id,group_id,executor_id) VALUES('current',?,'worker')", (other,))
+            db.execute("INSERT INTO registered_agents(id,group_id,ip,port,config,remark) VALUES('worker',?,'192.0.2.1',9090,'{}','测试机')", (other,))
+            db.execute("INSERT INTO workflow_sop_context VALUES('current',?,'本轮验收')", (verify,))
+            db.executemany('UPDATE jira_collections SET sop_id=?,sop_name=?,group_id=? WHERE request_id=?',
+                           [(repair, '修复', self.group, first), (repair, '修复', self.group, duplicate),
+                            (verify, '验收', other, second)])
+        overview = board(self.store, page=2, limit=1)['groupOverview']
+        self.assertEqual(overview['pending'], 2)
+        a, b, c = overview['groups']
+        self.assertEqual([a['groupName'], b['groupName'], c['groupName']], ['A组', 'B组', 'C组'])
+        self.assertEqual(a['pendingSops'], [{'sopId': repair, 'sopName': '修复', 'count': 2}])
+        self.assertEqual(b['pendingSops'], [{'sopId': verify, 'sopName': '验收', 'count': 1}])
+        self.assertEqual(b['runs'], [{'issueKey': 'TEST-7', 'workflowId': 'current', 'sopName': '本轮验收',
+                                      'executorId': 'worker', 'executorRemark': '测试机'}])
+        self.assertEqual(a['runs'], [])
+        self.assertEqual((c['pendingSops'], c['runs']), ([], []))
+        self.assertEqual(board(self.store, group_id=idle)['groupOverview'], {'groups': [c], 'pending': 0})
+        filtered = board(self.store, sop_id=repair, state='pending')['groupOverview']
+        self.assertEqual(filtered, {'groups': [a], 'pending': 2})
 
     def test_collection_indexes_upgrade_preserves_scoped_pages_with_tied_times(self):
         other_group, sop, other_sop = (str(uuid.uuid4()) for _ in range(3))

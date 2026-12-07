@@ -83,8 +83,14 @@ public class JiraPoolService {
     if (autoSelectSop && !group.isEmpty() && sopId.isEmpty() && options.size() == 1) {
       sopId = options.get(0).path("sopId").asText();
       if (pagination.page() != null) pagination = new JiraPagination(1, pagination.pageSize());
-      if (collections.page() != null) collections = new JiraPagination(1, collections.pageSize());
+      if (collections != null && collections.page() != null)
+        collections = new JiraPagination(1, collections.pageSize());
     }
+    String collectionQuery = "";
+    if (collections == null) collectionQuery = "&includeCollections=false";
+    else if (collections.page() != null)
+      collectionQuery =
+          "&collectionPage=" + collections.page() + "&collectionPageSize=" + collections.pageSize();
     String filters =
         "&project="
             + encode(project)
@@ -101,18 +107,18 @@ public class JiraPoolService {
                     + (before == null ? "" : "&before=" + before)
                     + filters
                     + pagination.query(before)
-                    + (collections.page() == null
-                        ? ""
-                        : "&collectionPage="
-                            + collections.page()
-                            + "&collectionPageSize="
-                            + collections.pageSize()));
+                    + collectionQuery);
     for (JsonNode item : result.path("items")) {
       if (item.hasNonNull("workflow_id"))
         ((ObjectNode) item).put("monitorUrl", runs.monitorUrl(item.path("workflow_id").asText()));
       for (JsonNode execution : item.path("executions"))
         ((ObjectNode) execution)
             .put("monitorUrl", runs.monitorUrl(execution.path("workflowId").asText()));
+    }
+    for (JsonNode groupRow : result.path("groupOverview").path("groups")) {
+      for (JsonNode run : groupRow.path("runs")) {
+        ((ObjectNode) run).put("monitorUrl", runs.monitorUrl(run.path("workflowId").asText()));
+      }
     }
     result.put("effectiveSopId", sopId);
     result.set("sops", options);
@@ -228,8 +234,26 @@ public class JiraPoolService {
   void advance(String id) {
     boolean failed = false;
     try {
+      // 一次最多用掉首次容量检查的空位；每领取下一单仍重新核验容量及截止时刻。
+      int remaining = Integer.MAX_VALUE;
+      while (remaining > 0) remaining = advanceOne(id, remaining);
+    } catch (RuntimeException error) {
+      failed = true;
+      if (warnedRequests.add(id))
+        LOGGER.warn(
+            "Jira 派发尚未完成，requestId={}，异常类型={}；后台将继续重试，连续失败不再重复警告。",
+            id,
+            error.getClass().getSimpleName());
+    } finally {
+      if (!failed) warnedRequests.remove(id);
+    }
+  }
+
+  private int advanceOne(String id, int budget) {
+    try {
       ObjectNode request = requests.status(id);
-      if (!request.hasNonNull("workflowId")) requests.validate(id);
+      String taskId = request.path("taskDefinitionId").asText();
+      if (!request.hasNonNull("workflowId")) requests.validate(id, taskId);
       ObjectNode spec = (ObjectNode) request.path("spec");
       ObjectNode collection =
           spec.deepCopy().put("requestId", id).put("source", request.path("source").asText());
@@ -237,30 +261,32 @@ public class JiraPoolService {
       String state = result.path("state").asText();
       if (state.equals("failed") || state.equals("cancelled")) {
         requests.state(id, state, result.path("reason").asText());
-        return;
+        return 0;
       }
       if (!state.equals("ready")) {
         requests.state(id, "waiting", "等待独立采集更新工单池。");
-        return;
+        return 0;
       }
       if (request.path("source").asText().equals("schedule")) requests.collectionReady(id);
+      int available = 1;
       if (!request.hasNonNull("reservationId")) {
         if (result.path("pending").asInt() == 0) {
           requests.state(id, "empty", "没有待分配工单。");
-          return;
+          return 0;
         }
-        if (gateway
+        available =
+            gateway
                 .post(
                     "/jira-capacity",
                     spec.deepCopy().put("workflowId", java.util.UUID.randomUUID().toString()))
                 .path("capacity")
-                .asInt()
-            == 0) {
+                .asInt();
+        if (available <= 0) {
           requests.state(
               id,
               "waiting",
               spec.has("debugExecutorId") ? "工单已采集，等待所选调试执行机及监督机可用。" : "工单已采集，等待空闲机器。");
-          return;
+          return 0;
         }
       }
       String reservation = requests.reservation(id);
@@ -277,9 +303,9 @@ public class JiraPoolService {
                 ? "empty"
                 : "waiting",
             "等待核验、空闲监督机或可领取工单。");
-        return;
+        return 0;
       }
-      var prepared = requests.prepare(id, (ObjectNode) binding);
+      var prepared = requests.prepare(id, taskId, (ObjectNode) binding);
       if (request.hasNonNull("workflowId")) workflows.submitPrepared(prepared.prepared());
       else
         workflows.submitReservation(prepared, request.path("source").asText(), "已领取 Jira 工单并启动任务。");
@@ -287,6 +313,7 @@ public class JiraPoolService {
           request.path("source").asText().equals("schedule")
               && gateway.get("/jira-collections/" + id).path("pending").asInt() > 0;
       requests.dispatched(id, remaining);
+      return remaining && request.hasNonNull("windowEndsAt") ? Math.min(budget, available) - 1 : 0;
     } catch (ConflictFailure error) {
       ObjectNode current = requests.status(id);
       if (current.hasNonNull("workflowId")
@@ -294,17 +321,14 @@ public class JiraPoolService {
         requests.state(id, "dispatching", "运行已创建，正在等待提交确认。");
       } else {
         gateway.delete("/jira-collections/" + id);
-        requests.state(id, "cancelled", "配置已变化或提交失败，旧来源停止派发。");
-      }
-    } catch (RuntimeException error) {
-      failed = true;
-      if (warnedRequests.add(id))
-        LOGGER.warn(
-            "Jira 派发尚未完成，requestId={}，异常类型={}；后台将继续重试，连续失败不再重复警告。",
+        requests.state(
             id,
-            error.getClass().getSimpleName());
-    } finally {
-      if (!failed) warnedRequests.remove(id);
+            "cancelled",
+            error instanceof JiraRequestStore.WindowEnded
+                ? error.getMessage()
+                : "配置已变化或提交失败，旧来源停止派发。");
+      }
+      return 0;
     }
   }
 }

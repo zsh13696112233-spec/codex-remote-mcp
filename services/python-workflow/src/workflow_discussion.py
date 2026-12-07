@@ -94,7 +94,7 @@ class DiscussionService:
         if target is None:
             return False
         documents_enabled = await db(self.store.document_enabled, workflow_id, target["nodeId"])
-        multi = documents_enabled and target.get("resultProtocolVersion") in (4, 5)
+        multi = documents_enabled and target.get("resultProtocolVersion") in (4, 5, 7)
         record = await db(self.store.get_discussion, workflow_id, message["messageId"])
         if record:
             if record["state"] == "completed":

@@ -6,6 +6,8 @@ import re
 from pathlib import PureWindowsPath
 from urllib.parse import urlsplit, urlunsplit
 
+from workflow_outcomes import EXTERNAL_LIMIT
+
 
 ISSUE_KEY = re.compile(r"[A-Z][A-Z0-9_]{0,110}-[1-9][0-9]{0,15}")
 
@@ -196,11 +198,14 @@ def _manually_cancelled(db, workflow_id):
 def flow_status(db, workflow_id, status, termination_json):
     if status not in ("completed", "failed", "cancelled"):
         return None
-    outcome = json.loads(termination_json or "{}").get("outcome")
+    termination = json.loads(termination_json or "{}")
+    outcome = termination.get("outcome")
     if outcome == "no_task":
         return "no_task"
     if status == "cancelled":
         return "cancelled" if _manually_cancelled(db, workflow_id) else "blocked"
+    if outcome == "blocked" and termination.get("reasonCategory") == EXTERNAL_LIMIT:
+        return EXTERNAL_LIMIT
     return "passed" if status == "completed" and not outcome else "blocked"
 
 
@@ -260,7 +265,9 @@ def _delivery_result(db, workflow_id):
     termination = json.loads(row['termination_json'] or '{}')
     if row['delivery_version'] >= 2 and row['status'] in ('completed', 'failed') and termination.get('outcome') != 'no_task':
         submitted = [d for d in deliveries if d['status'] == 'submitted']
-        if termination.get('outcome') == 'blocked' and not submitted and not unresolved:
+        if termination.get('reasonCategory') == EXTERNAL_LIMIT and not unresolved:
+            status = EXTERNAL_LIMIT
+        elif termination.get('outcome') == 'blocked' and not submitted and not unresolved:
             status = 'blocked'
         elif row['status'] == 'completed' and submitted and commits and not unresolved:
             status = 'limited_submitted' if any(d['submission_type'] == 'limited' for d in submitted) else 'fully_submitted'
@@ -436,6 +443,7 @@ class JiraStore:
             return result
 
     def jira_runs(self, group_id, *, before=None, limit=50, sop_id="", page=None):
+        from workflow_monitor import public_text
         if sop_id:
             import uuid
             uuid.UUID(sop_id)
@@ -464,8 +472,11 @@ class JiraStore:
             result = []
             for row in rows[:limit]:
                 deliveries = [dict(r) for r in db.execute("SELECT node_id AS nodeId,attempt,status,reference,summary,recorded_at AS recordedAt FROM workflow_jira_deliveries WHERE workflow_id=? ORDER BY recorded_at,node_id,attempt", (row["workflow_id"],))]
-                waiting = db.execute("SELECT kind FROM workflow_advance_gates WHERE workflow_id=? AND status IN ('pending','held') ORDER BY created_at DESC LIMIT 1", (row["workflow_id"],)).fetchone()
+                waiting = db.execute("SELECT kind,json_extract(business_result_json,'$.reasonCategory') AS category,json_extract(business_result_json,'$.reason') AS reason FROM workflow_advance_gates WHERE workflow_id=? AND status IN ('pending','held') ORDER BY created_at DESC LIMIT 1", (row["workflow_id"],)).fetchone()
                 termination = json.loads(row["termination_json"]) if row["termination_json"] else None
+                reason = termination["reason"] if termination else None
+                if not termination and waiting and waiting["category"] == EXTERNAL_LIMIT:
+                    reason = public_text(waiting["reason"])
                 from jira_pool import rework_history, execution_history
                 reworks = rework_history(db, row["server_key"], row["issue_key"])
                 executions = execution_history(db, row["server_key"], row["issue_key"])
@@ -473,8 +484,9 @@ class JiraStore:
                 result.append({**context(db, row["workflow_id"]), "executionCount": len(executions), "retryCount": max(0, len(executions) - 1), "executions": executions, "reworkCount": len(reworks), "reworks": reworks, "workflowId": row["workflow_id"], "taskDefinitionId": row["task_definition_id"],
                     "name": row["name"], "groupId": row["group_id"], "issueKey": row["issue_key"], "claimState": row["state"],
                     "status": row["status"], "outcome": termination["outcome"] if termination else None,
+                    "reasonCategory": termination.get("reasonCategory") if termination else waiting["category"] if waiting else None,
                     "waitingFor": waiting["kind"] if waiting else None,
-                    "reason": termination["reason"] if termination else None,
+                    "reason": reason,
                     "supervisorAgentId": row["supervisor_id"], "executorAgentId": row["executor_id"],
                     "supervisorRemark": row["supervisor_remark"] or "", "executorRemark": row["executor_remark"] or "",
                     "workingDirectory": row["cwd"], "createdAt": row["created_at"],

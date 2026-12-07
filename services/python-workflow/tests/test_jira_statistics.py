@@ -129,6 +129,31 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual((first['total'], second['total']), (2, 2))
         self.assertEqual({first['items'][0]['workflowId'], second['items'][0]['workflowId']}, {'first', 'second'})
 
+    def test_external_conditions_are_independent_in_every_rollup(self):
+        from workflow_outcomes import EXTERNAL_LIMIT
+        sop = str(uuid.uuid4())
+        self.issue(1)
+        self.execution('limited', 'failed', '2026-01-02', EXTERNAL_LIMIT)
+        self.results['limited']['flowStatus'] = EXTERNAL_LIMIT
+        with self.connect() as db:
+            db.execute('UPDATE workflows SET termination_json=?', (json.dumps({
+                'outcome': 'blocked', 'reasonCategory': EXTERNAL_LIMIT, 'reason': '需要达标账号'}),))
+            db.execute('INSERT INTO workflow_sop_context VALUES(?,?,?)', ('limited', sop, '验收'))
+        summary = statistics(self)
+        for counts in (summary['summary'], summary['groups'][0], summary['developers'][0]):
+            self.assertEqual([counts[k] for k in ('total', EXTERNAL_LIMIT, 'blocked', 'passed', 'other', 'rateDenominator')],
+                             [1, 1, 0, 0, 0, 0])
+        self.assertEqual(statistics(self, by_sop=True)['sopResults'][0][EXTERNAL_LIMIT], 1)
+        for category in ('other', 'blocked', 'passed'):
+            self.assertEqual(statistics(self, items=True, category=category)['items'], [])
+        items = statistics(self, by_sop=True, sop_id=sop, items=True, category=EXTERNAL_LIMIT)['items']
+        self.assertEqual([(x['issueKey'], x['reason']) for x in items], [('TEST-1', '需要达标账号')])
+        self.execution('retry', 'completed', '2026-01-03', 'completed_no_submission')
+        with self.connect() as db:
+            db.execute('INSERT INTO workflow_sop_context VALUES(?,?,?)', ('retry', sop, '验收'))
+        self.assertEqual(statistics(self)['summary'][EXTERNAL_LIMIT], 0)
+        self.assertEqual(statistics(self, by_sop=True)['sopResults'][0]['passed'], 1)
+
     def test_latest_ended_and_reprocessing(self):
         self.issue(1)
         self.issue(1)

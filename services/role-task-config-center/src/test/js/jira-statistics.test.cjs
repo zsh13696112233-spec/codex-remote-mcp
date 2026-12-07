@@ -68,7 +68,7 @@ test('unconfirmed submissions count as passes without a summary column or detail
   const html=h.nodes['#jiraStatsBody'].innerHTML;
   assert.doesNotMatch(html,/提交未确认|data-stat-category="submission_unknown"/);
   const [header,row]=html.match(/<tr>.*?<\/tr>/g);
-  const columns=view==='statistics'?8:7;
+  const columns=9;
   assert.equal((header.match(/<th>/g)||[]).length,columns);
   assert.equal((row.match(/<td>/g)||[]).length,columns);
   assert.match(html,/data-stat-category="passed"[^>]*>1<\/button>/);
@@ -147,4 +147,14 @@ test('SOP tab lists independent results, configured zero rows and scoped drilldo
    h.nodes['#jiraStatsBody'].onclick({target:{closest:()=>({dataset:{statSop:sop,statCategory:'blocked',statGroup:'team',statDeveloper:''}})}});
    assert.equal(h.ctx.clicked.sopId,sop);assert.equal(h.ctx.clicked.bySop,true);assert.equal(h.ctx.clicked.groupId,'team');
  }
+});
+
+test('external conditions have a separate developer count and are excluded from the rate',async()=>{
+ const h=fixture();
+ h.ctx.jiraView='developers';
+ h.ctx.api=async()=>({...result,developers:[{developer:'甲',total:10,passed:7,blocked:1,external_condition_limited:2}]});
+ await h.run('loadJiraStatistics()');
+ const html=h.nodes['#jiraStatsBody'].innerHTML;
+ assert.match(html,/data-stat-category="external_condition_limited" data-stat-group="" data-stat-developer="甲">2</);
+ assert.match(html,/>87.5%<\/td>/);
 });

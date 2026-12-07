@@ -61,6 +61,51 @@ class DeliveryTests(unittest.TestCase):
             db.execute("DELETE FROM workflow_jira_deliveries")
             self.assertEqual(execution_result(db, 'delivery')['status'], 'blocked')
 
+    def test_external_limit_survives_sidecar_stop_and_execution_history(self):
+        from workflow_gateway import _sidecar_job_snapshot
+        from workflow_outcomes import EXTERNAL_LIMIT
+        self.create('limited', advanceMode='automatic', resultProtocolVersion=6, jiraDeliveryVersion=3)
+        self.ready('limited')
+        self.store.prepare_node_dispatch('limited', 'one')
+        value = outcome(status='submitted', reference='r42')
+        del value['document']
+        value.update(documents=[], outcome='blocked', reasonCategory=EXTERNAL_LIMIT,
+                     reason='指定账号未达等级门槛，需要达标账号。')
+        commits = [{'repository': '客户端', 'revision': 'r42'}]
+        value['jiraDelivery'].update(submissionType='full', commits=commits)
+        self.store.sync_node_job('limited', 'one', _sidecar_job_snapshot({
+            'job_id': 'first', 'status': 'completed', 'businessResult': value}))
+        self.store.finish_business_termination('limited')
+        run = self.store.jira_runs('')['items'][0]
+        self.assertEqual(self.store.get_workflow('limited')['termination']['reasonCategory'], EXTERNAL_LIMIT)
+        self.assertIn('外部条件受限', self.store.get_workflow('limited')['response'])
+        for row in (run, run['executions'][0]):
+            self.assertEqual(row['executionResult']['flowStatus'], EXTERNAL_LIMIT)
+            self.assertEqual(row['executionResult']['submissionStatus'], 'full')
+            self.assertEqual(row['executionResult']['commits'], commits)
+            self.assertEqual((row['reasonCategory'], row['reason']), (EXTERNAL_LIMIT, value['reason']))
+
+    def test_external_wait_keeps_reason_without_counting_as_terminal(self):
+        from workflow_outcomes import EXTERNAL_LIMIT
+        self.create('waiting', advanceMode='semi_automatic', resultProtocolVersion=7, jiraDeliveryVersion=3)
+        self.ready('waiting')
+        self.store.prepare_node_dispatch('waiting', 'one')
+        value = outcome(status='blocked')
+        del value['document']
+        value.update(documents=[], outcome='blocked', reasonCategory=EXTERNAL_LIMIT, reason='指定账号被占用。')
+        value['jiraDelivery'].update(submissionType=None, commits=[])
+        self.store.sync_node_job('waiting', 'one', {
+            'status': 'completed', 'job_id': 'first', 'businessResult': value})
+        run = self.store.jira_runs('')['items'][0]
+        for row in (run, run['executions'][0]):
+            self.assertEqual((row['outcome'], row['executionResult']['flowStatus']), (None, None))
+            self.assertEqual((row['waitingFor'], row['reasonCategory'], row['reason']), ('blocked', EXTERNAL_LIMIT, value['reason']))
+        gate = self.store.get_workflow('waiting')['pendingAdvance']
+        self.store.cancel_workflow('waiting', gate_id=gate['gateId'])
+        run = self.store.jira_runs('')['items'][0]
+        self.assertEqual(run['executionResult']['flowStatus'], 'cancelled')
+        self.assertIsNone(run['reasonCategory'])
+
     def test_new_result_survives_actual_save_and_duplicate(self):
         self.create('saved', jiraDeliveryVersion=2)
         self.ready('saved')

@@ -5,6 +5,8 @@ from collections import Counter
 
 from workflow_allocation import decode
 from workflow_jira import execution_result, flow_status
+from workflow_outcomes import EXTERNAL_LIMIT
+from workflow_monitor import public_text
 from workflow_store import utc_now
 
 
@@ -58,10 +60,10 @@ def summarize_sops(db, rows):
     groups = {}
     for row in rows:
         entry = groups.setdefault(row['sop_id'], {'sopId': row['sop_id'], 'sopName': row['sop_name'],
-                                                   'total': 0, 'passed': 0, 'blocked': 0})
+                                                   'total': 0, 'passed': 0, 'blocked': 0, EXTERNAL_LIMIT: 0})
         entry['total'] += 1
         flow = flow_status(db, row['workflow_id'], row['status'], row['termination_json'])
-        if flow in ('passed', 'blocked'):
+        if flow in ('passed', 'blocked', EXTERNAL_LIMIT):
             entry[flow] += 1
     return {'sopResults': list(groups.values()), 'sops': [], 'generatedAt': utc_now()}
 
@@ -75,7 +77,7 @@ def statistics(store, group='', project='', *, items=False, category='', develop
         uuid.UUID(group)
     if any(not isinstance(v, str) or len(v) > 160 for v in (project, category, developer)):
         raise ValueError('统计筛选参数无效。')
-    if category not in ('', 'passed', 'other', 'completed_no_submission', 'rework_required', 'fully_submitted', 'limited_submitted', 'blocked', 'abnormal', 'cancelled', 'unknown', 'pending', 'submission_unknown', 'no_task'):
+    if category not in ('', 'passed', 'other', 'completed_no_submission', 'rework_required', 'fully_submitted', 'limited_submitted', 'blocked', 'abnormal', EXTERNAL_LIMIT, 'cancelled', 'unknown', 'pending', 'submission_unknown', 'no_task'):
         raise ValueError('统计结果分类无效。')
     with store._connect() as db:
         db.execute('BEGIN')
@@ -103,11 +105,14 @@ def statistics(store, group='', project='', *, items=False, category='', develop
             result = execution_result(db, row['workflow_id']) if row['workflow_id'] else None
             status, name = 'pending', '开发人未获取'
             flow, submission = None, 'unknown'
+            reason = None
             if result:
-                run = db.execute('SELECT status,spec_json,spec_zlib,jira_context_json FROM workflows WHERE workflow_id=?', (row['workflow_id'],)).fetchone()
+                run = db.execute('SELECT status,spec_json,spec_zlib,jira_context_json,termination_json FROM workflows WHERE workflow_id=?', (row['workflow_id'],)).fetchone()
                 flow, submission = result['flowStatus'], result['submissionStatus']
                 status = ({'full':'fully_submitted','limited':'limited_submitted','none':'completed_no_submission','unknown':'submission_unknown'}[submission]
                           if flow == 'passed' else flow or 'unknown')
+                if items and flow == EXTERNAL_LIMIT:
+                    reason = public_text(json.loads(run['termination_json'])['reason'])
                 people = result.get('developers') or decode(run).get('jiraReservation', {}).get('people', {}).get('developers', [])
                 if not people:
                     context = json.loads(run['jira_context_json'] or '{}')
@@ -126,14 +131,14 @@ def statistics(store, group='', project='', *, items=False, category='', develop
                 if len(people) == 1 and people[0]:
                     name = people[0]
             from jira_sop import context as sop_context
-            data.append({**sop_context(db, row['workflow_id']), 'flowStatus':flow, 'submissionStatus':submission, 'id':row['id'],'issueKey':row['issue_key'],'title':title[0] if title else '', 'groupIds':group_ids,
+            data.append({**sop_context(db, row['workflow_id']), 'flowStatus':flow, 'submissionStatus':submission, 'reason':reason, 'id':row['id'],'issueKey':row['issue_key'],'title':title[0] if title else '', 'groupIds':group_ids,
                          'developer':name,'status':status,'workflowId':row['workflow_id'],'finishedAt':row['finished_at'],'reprocessing':bool(active)})
         generated = utc_now()
         metadata = {'sops': [], 'sopMetadataPending': db.execute('SELECT COUNT(*) FROM workflow_jira_runs j LEFT JOIN workflow_sop_context s USING(workflow_id) WHERE s.workflow_id IS NULL').fetchone()[0]}
         if items:
             selected = [r for r in data if (not developer or r['developer']==developer) and
                         (not category or (r['flowStatus']=='passed' if category=='passed' else
-                         r['flowStatus'] not in ('passed','blocked') if category=='other' else r['status']==category)) and
+                         r['flowStatus'] not in ('passed','blocked',EXTERNAL_LIMIT) if category=='other' else r['status']==category)) and
                         (before is None or r['id']<before)]
             pagination, offset = page_window(len(selected), page, limit) if page is not None else ({}, 0)
             selected = selected[offset:]
@@ -151,4 +156,4 @@ def counts(rows):
     return {'total':len(rows), 'full':values['fully_submitted'], 'limited':values['limited_submitted'],
             'noSubmission':values['completed_no_submission'], 'submissionUnknown':values['submission_unknown'],
             'passed':passed, 'blocked':blocked, 'rateDenominator':passed + blocked,
-            'other':len(rows)-passed-blocked, 'categories':dict(values)}
+            EXTERNAL_LIMIT:values[EXTERNAL_LIMIT], 'other':len(rows)-passed-blocked-values[EXTERNAL_LIMIT], 'categories':dict(values)}

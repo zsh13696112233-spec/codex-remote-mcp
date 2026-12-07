@@ -50,7 +50,10 @@ final class DingTalkDocumentSummaryCard {
         "statusText",
         switch (snapshot.path("status").asText()) {
           case "cancelled" -> "已取消";
-          case "failed" -> snapshot.path("termination").isObject() ? "因阻断结束" : "执行失败";
+          case "failed" ->
+              snapshot.path("termination").isObject()
+                  ? DingTalkResultText.terminationTitle(snapshot.path("termination"))
+                  : "执行失败";
           default -> snapshot.path("termination").isObject() ? "无待处理任务，已结束" : "已完成";
         });
     data.put("summary", notice);

@@ -314,6 +314,26 @@ class RuntimePerformanceTests(unittest.TestCase):
         self.assertEqual(event["sequence"], sequence)
         self.assertEqual(event["payload"], payload)
 
+    def test_monitor_poll_only_exposes_ip_for_this_runs_active_step(self):
+        workflow = spec("one")
+        workflow["nodes"].append({"id": "b", "prompt": "next", "dependsOn": ["a"]})
+        self.store.create_workflow(workflow)
+        client = TestClient(create_app(db_path=self.path, orchestrator=SimpleNamespace()))
+        self.addCleanup(client.close)
+        with self.store._connect() as db:
+            db.execute("INSERT INTO registered_agents(id,ip,port,config) VALUES('worker','2001:db8::4',8888,'{}')")
+            db.execute("UPDATE workflows SET status='running' WHERE workflow_id='one'")
+            db.execute("UPDATE workflow_nodes SET agent_id='worker' WHERE workflow_id='one'")
+            db.execute("UPDATE workflow_nodes SET status='running' WHERE workflow_id='one' AND node_id='a'")
+        url = '/workflows/one?poll=true'
+        current, pending = client.get(url).json()['nodes']
+        self.assertEqual(current['executorIp'], '2001:db8::4')
+        self.assertNotIn('executorIp', pending)
+        self.assertNotIn('executorIp', client.get('/workflows/one').json()['nodes'][0])
+        with self.store._connect() as db:
+            db.execute("UPDATE workflow_nodes SET status='completed' WHERE workflow_id='one'")
+        self.assertNotIn('executorIp', client.get(url).json()['nodes'][0])
+
     def test_http_poll_events_scope_registration_and_status_batches(self):
         self.store.create_workflow(spec("one"))
         app = create_app(db_path=self.path, orchestrator=SimpleNamespace())

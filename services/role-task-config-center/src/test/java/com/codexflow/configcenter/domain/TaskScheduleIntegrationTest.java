@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.codexflow.configcenter.dto.SopSaveRequest;
 import com.codexflow.configcenter.dto.SopStepRequest;
 import com.codexflow.configcenter.dto.TaskDefinitionSaveRequest;
+import com.codexflow.configcenter.dto.TaskScheduleRequest;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -512,6 +513,101 @@ class TaskScheduleIntegrationTest extends com.codexflow.configcenter.GroupedFixt
     assertThat(workflowRuns.listRuns(f.taskId())).hasSize(1);
     launches.release(run.prepared().workflowId());
     schedules.delete(f.id());
+  }
+
+  @Test
+  void overnightWindowSkipsDowntimeAndExpiresAtTheExclusiveEnd() {
+    var task = createTask(false, null, false);
+    String taskId = task.path("id").asText(), sopId = task.path("sopId").asText();
+    assertThatThrownBy(
+            () ->
+                schedules.save(
+                    null,
+                    new TaskScheduleRequest(
+                        "时段", sopId, taskId, "window", null, null, true, GROUP, "22:00", "22:00")))
+        .isInstanceOf(IllegalArgumentException.class);
+    var saved =
+        schedules.save(
+            null,
+            new TaskScheduleRequest(
+                "夜间", sopId, taskId, "window", null, null, true, GROUP, "22:00", "02:00"));
+    String id = (String) saved.get("id");
+    var opening = ZonedDateTime.of(2031, 1, 1, 22, 0, 0, 0, ZoneId.of("Asia/Shanghai"));
+    try {
+      jdbc.update(
+          "UPDATE codex_task_schedules SET next_at=? WHERE id=?",
+          opening.minusDays(2).toInstant(),
+          id);
+      assertThat(schedules.claim(opening.minusSeconds(10))).doesNotContain(taskId);
+      assertThat(schedules.claim(opening)).contains(taskId);
+      var late = opening.plusHours(4).minusSeconds(5);
+      assertThat(schedules.claim(late)).contains(taskId);
+      assertThat(
+              jdbc.queryForObject(
+                      "SELECT dispatch_expires_at FROM codex_task_schedules WHERE id=?",
+                      java.sql.Timestamp.class,
+                      id)
+                  .toInstant())
+          .isEqualTo(opening.plusHours(4).toInstant());
+      assertThat(schedules.claim(opening.plusHours(4))).doesNotContain(taskId);
+      assertThat(schedules.claim(opening.plusDays(1))).contains(taskId);
+    } finally {
+      schedules.delete(id);
+    }
+  }
+
+  @Test
+  void ordinaryWindowRepeatsAfterSuccessAndPausesOnlyTheFailedOccurrence() {
+    var task = createTask(false, null, false);
+    String taskId = task.path("id").asText();
+    var now = ZonedDateTime.now(ZoneId.of("Asia/Shanghai"));
+    var format = java.time.format.DateTimeFormatter.ofPattern("HH:mm");
+    var request =
+        new TaskScheduleRequest(
+            "持续运行",
+            task.path("sopId").asText(),
+            taskId,
+            "window",
+            null,
+            null,
+            true,
+            GROUP,
+            now.minusHours(2).format(format),
+            now.plusHours(2).format(format));
+    String id = (String) schedules.save(null, request).get("id");
+    try {
+      var scan = now.plusSeconds(1);
+      var first =
+          schedules.claimDispatches(scan, Integer.MAX_VALUE).stream()
+              .filter(d -> d.taskId().equals(taskId))
+              .findFirst()
+              .orElseThrow();
+      String firstRun =
+          launches.reserveLatest(taskId, "schedule", first.token()).prepared().workflowId();
+      assertThat(schedules.claim(scan.plusSeconds(31))).doesNotContain(taskId);
+      workflowRuns.recordLiveStatus(
+          firstRun, "completed", tools.jackson.databind.node.JsonNodeFactory.instance.objectNode());
+      launches.release(firstRun);
+      var second =
+          schedules.claimDispatches(scan.plusSeconds(62), Integer.MAX_VALUE).stream()
+              .filter(d -> d.taskId().equals(taskId))
+              .findFirst()
+              .orElseThrow();
+      String secondRun =
+          launches.reserveLatest(taskId, "schedule", second.token()).prepared().workflowId();
+      workflowRuns.recordSubmissionFailure(secondRun, new IllegalStateException("测试失败"));
+      launches.release(secondRun);
+      assertThat(schedules.claim(scan.plusSeconds(93))).doesNotContain(taskId);
+      assertThat(
+              schedules.list("", GROUP).stream()
+                  .filter(row -> id.equals(row.get("id")))
+                  .findFirst()
+                  .orElseThrow())
+          .containsEntry("windowPaused", true);
+      assertThat(schedules.claim(scan.plusDays(1))).contains(taskId);
+    } finally {
+      schedules.delete(id);
+    }
   }
 
   private record DispatchFixture(

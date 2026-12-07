@@ -47,8 +47,9 @@ public class TaskLaunchStore {
     TaskDefinitionEntity task = requiredTaskForUpdate(taskId);
     validateStartable(task);
     requireStartSlot(task);
-    if ("schedule".equals(triggerSource)) schedules.requireEnabled(taskId, dispatchToken);
     PreparedRun prepared = workflowRuns.prepareBound(taskId, triggerSource, null, debugExecutorId);
+    if ("schedule".equals(triggerSource))
+      schedules.consumeDispatch(taskId, dispatchToken, prepared.workflowId());
     if (task.sop.jiraJql == null) task.activeWorkflowId = prepared.workflowId();
     tasks.saveAndFlush(task);
     return new LaunchReservation(task.id, prepared, task.notifyDingTalk);

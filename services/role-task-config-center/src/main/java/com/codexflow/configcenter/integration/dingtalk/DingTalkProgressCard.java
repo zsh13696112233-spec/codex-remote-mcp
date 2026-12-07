@@ -420,11 +420,11 @@ class DingTalkProgressCard {
   private static String cardStatus(JsonNode snapshot) {
     if (snapshot.path("termination").isObject()) {
       if (!isTerminal(snapshot.path("status").asText())) return "正在结束";
-      return "blocked".equals(snapshot.path("termination").path("outcome").asText())
-          ? "因阻断结束"
-          : "无待处理任务，已结束";
+      return DingTalkResultText.terminationTitle(snapshot.path("termination"));
     }
     if (hasGate(snapshot.path("pendingAdvance"))) {
+      if (DingTalkResultText.externalConditionLimited(snapshot.path("pendingAdvance")))
+        return "外部条件受限，等待人工处理";
       return "held".equals(snapshot.path("pendingAdvance").path("state").asText())
           ? "🟡 已暂停"
           : "🟡 等待确认";

@@ -22,7 +22,7 @@ class JiraPoolServiceTest {
   }
 
   private ObjectNode setup(int pending) {
-    var request = node().put("source", "web");
+    var request = node().put("source", "web").put("taskDefinitionId", "task");
     request.set("spec", node());
     when(requests.status("r")).thenReturn(request);
     when(gateway.post(eq("/jira-collections"), any()))
@@ -96,6 +96,13 @@ class JiraPoolServiceTest {
         .get(
             "/jira-pool?groupId=group&project=&task=&state="
                 + "&page=3&pageSize=20&collectionPage=3&collectionPageSize=20");
+    var poolOnly = service.board("group", null, "", "", "", "", page, null, true);
+    assertEquals(sop, poolOnly.path("effectiveSopId").asText());
+    verify(gateway)
+        .get(
+            "/jira-pool?groupId=group&project=&task=&state=&sopId="
+                + sop
+                + "&page=1&pageSize=20&includeCollections=false");
     verifyNoMoreInteractions(gateway);
   }
 
@@ -160,6 +167,9 @@ class JiraPoolServiceTest {
   @Test
   void boardAddsMonitorLinksForEveryHistoricalExecutionEvenWhenQueuedAgain() {
     var result = node();
+    var group = result.putObject("groupOverview").putArray("groups").addObject();
+    var active = group.putArray("runs").addObject().put("workflowId", "active");
+    when(runs.monitorUrl("active")).thenReturn("/monitor?workflowId=active");
     var item = result.putArray("items").addObject();
     item.putNull("workflow_id");
     var executions = item.putArray("executions");
@@ -172,6 +182,7 @@ class JiraPoolServiceTest {
 
     var board = service.board("", null, "", "", "");
 
+    assertEquals("/monitor?workflowId=active", active.path("monitorUrl").asText());
     assertEquals(
         "/monitor?workflowId=first",
         board.path("items").get(0).path("executions").get(0).path("monitorUrl").asText());
@@ -224,7 +235,7 @@ class JiraPoolServiceTest {
     setup(0);
     service.advance("r");
     verify(requests).state("r", "empty", "没有待分配工单。");
-    verify(requests, never()).prepare(any(), any());
+    verify(requests, never()).prepare(any(), any(), any());
     verifyNoInteractions(workflows);
   }
 
@@ -247,7 +258,7 @@ class JiraPoolServiceTest {
     when(gateway.get("/jira-collections/r")).thenReturn(node().put("pending", 0));
     var prepared =
         new TaskLaunchStore.LaunchReservation("task", new PreparedRun("run", node()), false);
-    when(requests.prepare(eq("r"), any())).thenReturn(prepared);
+    when(requests.prepare(eq("r"), eq("task"), any())).thenReturn(prepared);
     service.advance("r");
     verify(requests).collectionReady("r");
     verify(workflows).submitReservation(eq(prepared), eq("schedule"), anyString());
@@ -260,6 +271,25 @@ class JiraPoolServiceTest {
   }
 
   @Test
+  void windowFillsThreeSlotsInOneScanAndChecksEachReservation() {
+    setup(8).put("source", "schedule").put("windowEndsAt", "2031-01-01T04:00:00Z");
+    when(gateway.post(eq("/jira-capacity"), any()))
+        .thenReturn(
+            node().put("capacity", 3), node().put("capacity", 2), node().put("capacity", 1));
+    when(requests.reservation("r")).thenReturn("res1", "res2", "res3");
+    when(gateway.post(eq("/jira-reservations"), any()))
+        .thenReturn(node().set("reservation", node()));
+    when(gateway.get("/jira-collections/r")).thenReturn(node().put("pending", 5));
+    when(requests.prepare(eq("r"), eq("task"), any()))
+        .thenReturn(
+            new TaskLaunchStore.LaunchReservation("task", new PreparedRun("run", node()), false));
+    service.advance("r");
+    verify(requests, times(3)).validate("r", "task");
+    verify(requests, times(3)).dispatched("r", true);
+    verify(workflows, times(3)).submitReservation(any(), eq("schedule"), anyString());
+  }
+
+  @Test
   void unknownVerificationDoesNotLoseLastReservedIssue() {
     setup(0).put("reservationId", "reservation");
     when(requests.reservation("r")).thenReturn("reservation");
@@ -268,7 +298,7 @@ class JiraPoolServiceTest {
     when(gateway.get("/jira-collections/r")).thenReturn(node().put("pending", 0));
     service.advance("r");
     verify(requests).state(eq("r"), eq("waiting"), anyString());
-    verify(requests, never()).prepare(any(), any());
+    verify(requests, never()).prepare(any(), any(), any());
   }
 
   @Test
@@ -279,7 +309,7 @@ class JiraPoolServiceTest {
         .thenReturn(node().set("reservation", node()));
     var prepared =
         new TaskLaunchStore.LaunchReservation("task", new PreparedRun("run", node()), false);
-    when(requests.prepare(eq("r"), any())).thenReturn(prepared);
+    when(requests.prepare(eq("r"), eq("task"), any())).thenReturn(prepared);
     when(workflows.submitPrepared(any())).thenThrow(new ConflictFailure("等待历史升级登记"));
     when(runs.runStatus("run")).thenReturn("submitting");
     service.advance("r");

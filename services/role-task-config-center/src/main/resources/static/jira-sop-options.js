@@ -1,4 +1,27 @@
 const sopJiraCatalogs = new Map();
+let sopJiraEditor=null;
+
+async function openSopJiraEditor(){
+  const draft=state.sop.draft;
+  if(!draft?.jiraEnabled||(sopJiraEditor?.draft===draft&&sopJiraEditor.loading))return;
+  const editor={draft,loading:true,error:''};
+  sopJiraEditor=editor;
+  refreshSopJiraOptionsView(draft);
+  try{
+    const result=await api('/api/jira-accounts');
+    if(sopJiraEditor!==editor||state.sop.draft!==draft||state.page!=='sops')return;
+    state.jiraAccounts=result.accounts;
+    sopJiraCatalogs.clear();
+  }catch(error){
+    editor.error='Jira 账号加载失败，请重试。';
+  }finally{
+    editor.loading=false;
+  }
+  if(sopJiraEditor!==editor||state.sop.draft!==draft||state.page!=='sops')return;
+  refreshSopJiraOptionsView(draft);
+  if(!editor.error)await loadSopJiraOptions();
+}
+
 function sopJiraKey(d){return JSON.stringify([d.groupId,d.jiraConnectionId,d.jiraProject,d.jiraIssueType])}
 function sopJiraSelected(value){return [...new Set((value||'').split(/[,，]/).map(v=>v.trim()).filter(Boolean))]}
 function sopJiraChoices(field, values, selected){
@@ -17,6 +40,15 @@ function sopJiraMulti(field,label,values,value){
   return `<div class="jira-option-field"><span>${label}</span><details class="jira-option-multi" data-jira-menu="${field}"><summary>${esc(names.join('、')||(field==='jiraIssueType'?'不限类型':'请选择'))}</summary><div role="group" aria-label="${label}">${choices.length?choices.map(item=>`<label><input type="checkbox" data-jira-choice="${field}" value="${esc(item.value)}" ${selected.includes(item.value)?'checked':''}>${esc(item.name)}${item.missing?'（待确认）':''}</label>`).join(''):'<small>暂无可用选项</small>'}</div></details></div>`;
 }
 function sopJiraOptionsBody(d){
+  const editor=sopJiraEditor?.draft===d?sopJiraEditor:null;
+  if(!editor||editor.loading||editor.error){
+    const summary=d.jiraProject?[
+      ['项目',d.jiraProject],['类型',d.jiraIssueType||'不限'],['状态',d.jiraStatus],['处理角色',d.jiraRoles]
+    ].map(([label,value])=>label+'：'+esc(value)).join(' · '):'';
+    return `${summary?`<p class="meta">${summary}</p>`:''}
+      <button type="button" data-jira-edit ${editor?.loading?'disabled':''}>${editor?.loading?'正在加载 Jira 账号…':editor?.error?'重试加载账号':'编辑 Jira 领取条件'}</button>
+      ${editor?.error?`<p role="alert">${esc(editor.error)}</p>`:''}`;
+  }
   const entry=sopJiraCatalogs.get(sopJiraKey(d))||{},data=entry.data||{};
   const message=entry.loading?'正在读取 Jira 选项…':entry.error||data.rolesError||(!d.jiraConnectionId?'请先选择账号。':!d.jiraProject?'请选择项目。':'');
   const missing=entry.projects&&!entry.loading&&[
@@ -46,7 +78,9 @@ function refreshSopJiraOptionsView(d){
   if(focus?.field)[...panel.querySelectorAll('[data-jira-choice],[data-jira-select]')].find(item=>(item.dataset.jiraChoice||item.dataset.jiraSelect)===focus.field&&item.value===focus.value)?.focus();
 }
 async function loadSopJiraOptions(force=false){
-  const d=state.sop.draft;if(!d?.jiraEnabled||!d.jiraConnectionId)return;
+  const d=state.sop.draft,editor=sopJiraEditor;
+  if(state.page!=='sops'||state.sop.tab!=='workflow'||!d?.jiraEnabled||!d.jiraConnectionId||
+     editor?.draft!==d||editor.loading||editor.error)return;
   const key=sopJiraKey(d),previous=sopJiraCatalogs.get(key);
   if(previous?.loading||(!force&&previous?.attempted&&Date.now()-previous.checkedAt<600000))return;
   const entry={...previous,loading:true,attempted:true,checkedAt:Date.now(),error:''};sopJiraCatalogs.set(key,entry);refreshSopJiraOptionsView(d);
@@ -54,7 +88,9 @@ async function loadSopJiraOptions(force=false){
     if(!(state.jiraAccounts||[]).some(a=>a.id===d.jiraConnectionId&&a.groupId===d.groupId&&a.enabled&&a.testStatus==='passed'))throw Error('请重新选择本组可用账号。');
     const root=await api(`/api/jira-accounts/${encodeURIComponent(d.jiraConnectionId)}/options?refresh=${force}`);
     entry.projects=root.projects;
-    if(sopJiraKey(d)!==key)return;
+    if(sopJiraKey(d)!==key||sopJiraEditor!==editor||state.page!=='sops'||state.sop.draft!==d){
+      entry.attempted=false;return;
+    }
     if(d.jiraProject){
       const project=root.projects.find(p=>p.id===d.jiraProject||p.key===d.jiraProject||p.name===d.jiraProject);
       if(!project)throw Error('原项目不在当前账号的项目列表中，请重新选择。');
@@ -77,4 +113,7 @@ function handleSopJiraChange(event){
   if(field){d[field]=event.target.value;syncDirtyUi();refreshSopJiraOptionsView(d);loadSopJiraOptions();return true}
   return false;
 }
-document.addEventListener('click',event=>{if(event.target.closest('[data-jira-options-refresh]'))loadSopJiraOptions(true)});
+document.addEventListener('click',event=>{
+  if(event.target.closest('[data-jira-edit]'))openSopJiraEditor();
+  if(event.target.closest('[data-jira-options-refresh]'))loadSopJiraOptions(true);
+});

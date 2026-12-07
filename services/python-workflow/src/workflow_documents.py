@@ -71,7 +71,7 @@ def validate_descriptors(documents: Any) -> None:
 def enabled(connection: sqlite3.Connection, workflow_id: str, node_id: str) -> bool:
     return connection.execute("""SELECT 1 FROM workflow_nodes n JOIN workflows w USING(workflow_id)
         WHERE n.workflow_id=? AND n.node_id=? AND w.advance_mode='semi_automatic'
-        AND (w.result_protocol_version=5 OR (n.position=0
+        AND (w.result_protocol_version IN (5,7) OR (n.position=0
         AND EXISTS (SELECT 1 FROM workflow_nodes next WHERE next.workflow_id=n.workflow_id AND next.position=1)))""",
         (workflow_id, node_id)).fetchone() is not None
 
@@ -270,13 +270,13 @@ def validate_many(items: Any, *, semi: bool = False) -> list[dict[str, Any]]:
 def save_many(connection: sqlite3.Connection, workflow_id: str, node_id: str, source_id: str,
               items: list[dict[str, Any]], now: str) -> None:
     node = connection.execute("""SELECT n.agent_id,w.result_protocol_version FROM workflow_nodes n JOIN workflows w USING(workflow_id)
-        WHERE n.workflow_id=? AND n.node_id=? AND ((w.advance_mode='automatic' AND w.result_protocol_version=3) OR
-        (w.advance_mode='semi_automatic' AND (w.result_protocol_version=5 OR (w.result_protocol_version=4 AND n.position=0
+        WHERE n.workflow_id=? AND n.node_id=? AND ((w.advance_mode='automatic' AND w.result_protocol_version IN (3,6)) OR
+        (w.advance_mode='semi_automatic' AND (w.result_protocol_version IN (5,7) OR (w.result_protocol_version=4 AND n.position=0
          AND EXISTS (SELECT 1 FROM workflow_nodes next WHERE next.workflow_id=n.workflow_id AND next.position=1)))))""",
         (workflow_id, node_id)).fetchone()
     if node is None:
         raise ValueError('当前步骤不支持保存文档清单。')
-    semi = node["result_protocol_version"] in (4, 5)
+    semi = node["result_protocol_version"] in (4, 5, 7)
     validate_many(items, semi=semi)
     if connection.execute('SELECT 1 FROM workflow_document_batches WHERE workflow_id=? AND node_id=? AND source_id=?',
                           (workflow_id, node_id, source_id)).fetchone():

@@ -39,6 +39,14 @@ class SopDeletionIntegrationTest extends com.codexflow.configcenter.GroupedFixtu
         service.createTask(
             grouped(new TaskDefinitionSaveRequest("待删除任务", "验证 SOP 软删除", sopId, null, true)));
 
+    assertThat(service.listSopSummaries())
+        .filteredOn(item -> sopId.equals(item.id()))
+        .singleElement()
+        .satisfies(
+            item -> {
+              assertThat(item.groupId()).isEqualTo(GROUP);
+              assertThat(item.stepCount()).isEqualTo(1);
+            });
     service.deleteTask(task.path("id").asText());
     service.deleteSop(sopId);
     entityManager.flush();
@@ -51,6 +59,7 @@ class SopDeletionIntegrationTest extends com.codexflow.configcenter.GroupedFixtu
             jdbc.queryForObject(
                 "select enabled from codex_sop_sops where id = ?", Boolean.class, sopId))
         .isFalse();
+    assertThat(service.listSopSummaries()).noneMatch(item -> sopId.equals(item.id()));
     assertThat(service.listSops("")).noneMatch(item -> sopId.equals(item.path("id").asText()));
     assertThatThrownBy(() -> service.getSop(sopId)).isInstanceOf(NotFoundFailure.class);
   }

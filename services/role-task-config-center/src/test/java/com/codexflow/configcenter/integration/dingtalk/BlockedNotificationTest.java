@@ -91,6 +91,19 @@ class BlockedNotificationTest {
   }
 
   @Test
+  void externalConditionShowsItsOwnTitleWithoutSendingBlockedAlert() {
+    String id = reserve();
+    var snapshot = runtime();
+    var termination = (ObjectNode) snapshot.path("termination");
+    termination.put("reasonCategory", "external_condition_limited");
+    when(gateway.get("/workflows/" + id)).thenReturn(snapshot);
+    assertThat(DingTalkResultText.terminationTitle(termination)).isEqualTo("外部条件受限");
+    service.observe(store.read(id));
+    assertThat(store.read(id).state()).isEqualTo("not_applicable");
+    verifyNoInteractions(transport);
+  }
+
+  @Test
   void blockedUsesRecipientAndFrozenTargetOnce() {
     String id = reserve();
     service.observe(store.read(id));

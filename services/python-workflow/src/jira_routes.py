@@ -149,12 +149,16 @@ async def jira_pool_board(request):
     from jira_pool import board
     try:
         before = request.query_params.get('before')
+        include_collections = request.query_params.get('includeCollections', 'true')
+        if include_collections not in ('true', 'false'):
+            raise ValueError('采集记录开关无效。')
         return JSONResponse(await _database_call(board, request.app.state.gateway.store,
             request.query_params.get('groupId', ''), int(before) if before else None, int(request.query_params.get('pageSize', '50')),
             request.query_params.get('project', ''), request.query_params.get('task', ''), request.query_params.get('state', ''), request.query_params.get('sopId', ''),
             page=int(request.query_params['page']) if 'page' in request.query_params else None,
             collection_page=int(request.query_params['collectionPage']) if 'collectionPage' in request.query_params else None,
-            collection_limit=int(request.query_params.get('collectionPageSize', '20'))))
+            collection_limit=int(request.query_params.get('collectionPageSize', '20')),
+            include_collections=include_collections == 'true'))
     except (ValueError, RuntimeError) as error:
         return _internal_error_response(error)
 

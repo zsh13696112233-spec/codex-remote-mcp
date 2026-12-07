@@ -19,6 +19,10 @@ const text = value => value == null ? "" : String(value);
 const zh = status => STATUS[status] || "状态未知";
 const fmt = value => value ? new Date(value).toLocaleString("zh-CN", {hour12: false}) : "—";
 
+function waitObstacle(advance) {
+  return advance.reasonCategory === "external_condition_limited" ? "外部条件受限，等待人工处理" : "当前步骤遇到阻碍，等待人工处理";
+}
+
 function elapsed(start, end) {
   if (!start) return "—";
   const seconds = Math.floor(Math.max(0, new Date(end || Date.now()) - new Date(start)) / 1000);
@@ -98,6 +102,7 @@ async function refresh() {
         if (!node.resultUnchanged) return node;
         const cached = previous.get(node.id);
         const merged = {...cached, ...node};
+        if (!node.executorIp) delete merged.executorIp;
         delete merged.resultUnchanged;
         return merged;
       });
@@ -329,7 +334,8 @@ function consume(event) {
     const terminalStatus = event.type.slice("workflow.".length);
     const snapshot = state.snapshot?.status === terminalStatus ? state.snapshot : null;
     const termination = payload.termination || snapshot?.termination;
-    if (termination?.outcome === "blocked") notice = "本轮流程因阻断结束。";
+    if (termination?.reasonCategory === "external_condition_limited") notice = "本轮流程因外部条件受限结束。";
+    else if (termination?.outcome === "blocked") notice = "本轮流程因阻断结束。";
     if (termination?.outcome === "no_task") notice = "无待处理任务，本轮流程已结束。";
     if (!termination && (payload.error === CODEX_FAILURE || snapshot?.error === CODEX_FAILURE)) notice = CODEX_FAILURE;
     const result = payload.response || snapshot?.response;
@@ -496,7 +502,7 @@ function renderSteps(nodes, initializing = false) {
   nodes.forEach((node, index) => {
     const chatEnabled = Boolean(node.canContinueChat);
     const taskEnded = TERMINAL.has(state.snapshot?.status);
-    const signature = JSON.stringify([taskEnded, chatEnabled, node.resultRevision == null ? node : [node.id, node.resultRevision],
+    const signature = JSON.stringify([taskEnded, chatEnabled, node.resultRevision == null ? node : [node.id, node.resultRevision, node.status, node.executorIp],
       initializing ? initializationMessage(state.snapshot) : null,
       state.snapshot?.pendingAdvance?.completedNodeId === node.id ? state.snapshot.pendingAdvance : null]);
     const cached = state.stepRows.get(node.id);
@@ -520,6 +526,9 @@ function renderSteps(nodes, initializing = false) {
 
     const details = make("div", "step-details");
     addDetail(details, "执行机", node.agentId || "未指定");
+    if (!taskEnded && stateName === "running") {
+      addDetail(details, "执行机 IP", node.executorIp || "未登记").className = "executor-ip";
+    }
     addDetail(details, "负责角色", node.roleName || "未指定角色");
     addDetail(details, "开始时间", fmt(node.startedAt));
     addDetail(details, "结束时间", fmt(node.finishedAt));
@@ -581,7 +590,7 @@ function renderSteps(nodes, initializing = false) {
       const gate = make("div", "advance-waiting");
       const copy = make("div", "advance-copy");
       copy.append(
-        make("strong", "", advance.state === "busy" ? "正在处理步骤操作，请稍候" : policy ? (blocked ? "当前步骤遇到阻碍，等待人工处理" : finalWait ? "最终结果等待确认" : "等待进入下一步") : held
+        make("strong", "", advance.state === "busy" ? "正在处理步骤操作，请稍候" : policy ? (blocked ? waitObstacle(advance) : finalWait ? "最终结果等待确认" : "等待进入下一步") : held
           ? `保持等待：暂不进入${next?.displayName || "下一步骤"}`
           : `等待进入下一步：${next?.displayName || "下一步骤"}`),
         make("span", "", policy ? (advance.state === "busy" ? "正在处理，请等待处理结果。" : held ? "等待人工处理，不会自动流转或结束，请通过按钮操作。" : `无人回复将在 ${new Date(advance.expiresAt).toLocaleString()} 自动${blocked?"阻断结束":finalWait?"正常结束":"进入下一步"}。回复后取消倒计时。`) + (blocked && advance.state !== "busy" ? "请通过钉钉卡片“重新执行”处理本步骤，或在配置中心终止任务。" : "") : held
@@ -634,7 +643,7 @@ function render(snapshot) {
   $(".live-badge").hidden = false;
   $("#executionDetails").disabled = false;
   const status = $("#status");
-  status.textContent = snapshot.termination ? (TERMINAL.has(snapshot.status) ? (snapshot.termination.outcome === "blocked" ? "因阻断结束" : "无待处理任务，已结束") : "正在结束") : isInitializing(snapshot) ? "准备中" : zh(snapshot.status);
+  status.textContent = snapshot.termination ? (TERMINAL.has(snapshot.status) ? (snapshot.termination.reasonCategory === "external_condition_limited" ? "外部条件受限" : snapshot.termination.outcome === "blocked" ? "因阻断结束" : "无待处理任务，已结束") : "正在结束") : isInitializing(snapshot) ? "准备中" : zh(snapshot.status);
   status.className = `status ${visualState(snapshot.status)}`;
   const nodes = snapshot.nodes || [];
   const initializing = isInitializing(snapshot);
@@ -650,7 +659,7 @@ function render(snapshot) {
     : snapshot.pendingAdvance?.state === "busy"
     ? "正在处理步骤操作，请稍候"
     : snapshot.pendingAdvance?.kind === "blocked"
-    ? "当前步骤遇到阻碍，等待人工处理"
+    ? waitObstacle(snapshot.pendingAdvance)
     : snapshot.pendingAdvance?.kind === "finish"
     ? "最终结果等待确认结束"
     : snapshot.pendingAdvance?.state === "held"

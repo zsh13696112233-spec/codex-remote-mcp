@@ -972,7 +972,7 @@ class WorkflowGateway:
             "如果 failurePolicy=stop，任一节点失败后不得启动后续节点。\n"
             "正式步骤可能报告业务阻断或无任务并由平台提前结束；"
             "发现 termination 或步骤 outcome 为 blocked/no_task 时不得再派发步骤，"
-            "只说明已保存的停止原因，不得宣称所有业务已完成。\n"
+            "只说明已保存的停止原因；reasonCategory 为 external_condition_limited 时称为外部条件受限。不得宣称所有业务已完成。\n"
             "如果配置了 waitPolicy，以中央 pendingAdvance 为准：遇阻仅等待人工处理，不能宣布终止；"
             "最后一步成功也必须等待最终确认，不能宣称任务已结束。平台处理计时、重新执行和结束，"
             "存在等待时本轮监督可返回说明，不自行重新执行步骤或收尾。\n"
@@ -1544,6 +1544,7 @@ async def get_workflow(request: Request) -> Response:
             gateway.store.poll_workflow, request.path_params["workflow_id"],
             request.query_params.get("knownRevision"),
             json.loads(request.query_params["knownResults"]) if "knownResults" in request.query_params else None,
+            monitor=request.query_params.get("poll") == "true",
         )
         return JSONResponse(snapshot)
     except ValueError as error:
@@ -2001,7 +2002,9 @@ def _sidecar_job_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
             if "documents" in value:
                 items = value["documents"]
                 version = 4 if isinstance(items, list) and any(isinstance(item, dict) and "primary" in item for item in items) else 3
-        # v4/v5 字段相同，空文档清单的 v3/v4/v5 结构相同；存储层仍以运行冻结版本校验。
+                if "reasonCategory" in value:
+                    version = 7 if version == 4 else 6
+        # 空文档清单无法确定文档模式，存储层仍按运行冻结版本校验。
         from workflow_jira import COMPLETION_STATUSES
         delivery = value.get("jiraDelivery") if isinstance(value, dict) else None
         delivery_version = 1

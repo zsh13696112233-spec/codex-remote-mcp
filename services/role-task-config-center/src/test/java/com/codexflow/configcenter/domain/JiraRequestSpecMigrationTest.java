@@ -25,7 +25,12 @@ class JiraRequestSpecMigrationTest {
         "INSERT INTO codex_jira_requests(id,task_definition_id,source,spec_json,state) VALUES('old','task','schedule',?,'empty')",
         snapshot);
     var flyway = Flyway.configure().dataSource(data).load();
-    assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+    assertThat(flyway.migrate().migrations).extracting(m -> m.version).contains("53", "55");
+    assertThat(
+            db.queryForObject(
+                "SELECT window_ends_at FROM codex_jira_requests WHERE id='old'",
+                java.sql.Timestamp.class))
+        .isNull();
     assertThat(
             db.queryForObject(
                 "SELECT spec_json FROM codex_jira_requests WHERE id='old'", String.class))

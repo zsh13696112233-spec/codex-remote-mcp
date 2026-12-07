@@ -89,7 +89,9 @@ public class BlockedNotificationService {
     if (!Set.of("completed", "failed", "cancelled").contains(state)) return;
     JsonNode termination = runtime.path("termination");
     boolean blocked =
-        "failed".equals(state) && "blocked".equals(termination.path("outcome").asText());
+        "failed".equals(state)
+            && "blocked".equals(termination.path("outcome").asText())
+            && !DingTalkResultText.externalConditionLimited(termination);
     JsonNode context = runtime.path("jiraContext");
     boolean completed =
         "completed".equals(state)

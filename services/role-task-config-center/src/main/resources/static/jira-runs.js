@@ -8,8 +8,9 @@ function jiraCommitHtml(row) {
   return (row.executionResult?.source==='historical_review'?'<small>历史核对</small>':row.executionResult?.source==='manual_review'?'<small>人工核对</small>':'') + (row.executionResult?.commits||[]).map(c=>`<small>${esc(c.repository)} ${esc(c.revision)}</small>`).join('');
 }
 function jiraRunStatus(row) {
-  const flowLabels={passed:'流程通过',blocked:'流程阻断',cancelled:'人工取消',no_task:'无待处理任务',unknown:'结果未确认'};
+  const flowLabels={external_condition_limited:'外部条件受限',passed:'流程通过',blocked:'流程阻断',cancelled:'人工取消',no_task:'无待处理任务',unknown:'结果未确认'};
   if(flowLabels[row.executionResult?.flowStatus])return flowLabels[row.executionResult.flowStatus];
+  if (row.reasonCategory === 'external_condition_limited') return row.waitingFor ? '外部条件受限，等待人工处理' : '外部条件受限';
   const resultLabels={rework_required:'审核不通过（待返工）',completed_no_submission:'正常结束（无提交）',fully_submitted:'完整提交',limited_submitted:'受限提交',blocked:'阻断结束',abnormal:'异常',unknown:'历史结果未确认'};
   if(resultLabels[row.executionResult?.status])return resultLabels[row.executionResult.status];
   if (row.outcome === 'no_task') return '无可领取工单';
@@ -28,7 +29,8 @@ function jiraClaimStatus(row) {
 }
 function jiraStatusKind(row) {
   const flow=row.executionResult?.flowStatus;
-  if(flow)return {passed:'success',blocked:'failed',cancelled:'muted',no_task:'muted',unknown:'muted'}[flow]||'muted';
+  if(row.reasonCategory==='external_condition_limited')return 'waiting';
+  if(flow)return {external_condition_limited:'waiting',passed:'success',blocked:'failed',cancelled:'muted',no_task:'muted',unknown:'muted'}[flow]||'muted';
   if(row.executionResult?.status==='completed_no_submission')return 'success';
   if(['limited_submitted','rework_required'].includes(row.executionResult?.status))return 'waiting';
   if(['blocked','abnormal'].includes(row.executionResult?.status))return 'failed';
@@ -129,7 +131,7 @@ function jiraCenterHtml() {
       </form>
       <section class="jira-pool-summary" aria-label="当前筛选工单摘要">
         <span class="jira-summary-label">当前筛选</span>
-        <div id="poolProjects" class="jira-metrics"><div><span>项目</span><strong>—</strong></div><div><span>待分配工单</span><strong>—</strong></div><div><span>执行中</span><strong>—</strong></div></div>
+        <div id="poolProjects" class="jira-metrics"><div><span>分组</span><strong>—</strong></div><div><span>待分配工单</span><strong>—</strong></div><div><span>执行中</span><strong>—</strong></div></div>
       </section>
       <div id="poolItems" class="jira-table-scroll"><div class="empty">正在加载工单…</div></div>
       <div id="poolPager" class="jira-pagination"></div>
@@ -384,11 +386,12 @@ function jiraExecutionLabel(execution) {
 }
 function jiraExecutionDetailHtml(row,execution) {
   const commits=jiraCommitHtml(execution);
+  const limited=execution.reasonCategory==='external_condition_limited';
   return `<div class="jira-execution-heading"><h3>${esc(jiraExecutionLabel(execution))}</h3><span class="jira-status ${jiraStatusKind(execution)}">${esc(jiraRunStatus(execution))}</span></div>
     ${execution.executionResult?.note?`<p class="jira-execution-review">${execution.executionResult.source==='manual_review'?'人工核对：':'结果说明：'}${esc(execution.executionResult.note)}</p>`:''}
     ${execution.stopPending?'<p class="jira-execution-warning">等待确认执行已停止</p>':''}
     <div class="jira-execution-times"><div><span>开始时间</span><strong>${execution.startedAt?esc(time(execution.startedAt)):'未记录'}</strong></div><div><span>结束时间</span><strong>${execution.finishedAt?esc(time(execution.finishedAt)):'尚未结束'}</strong></div></div><dl class="jira-execution-reasons">
-    ${(execution.executionResult?.flowStatus==='blocked'||execution.outcome==='blocked')?`<div class="jira-reason-block blocked"><dt>本轮阻断原因</dt><dd>${esc(execution.reason||'未记录具体原因，请查看运行过程。')}</dd></div>`:''}
+    ${(limited||execution.executionResult?.flowStatus==='blocked'||execution.outcome==='blocked')?`<div class="jira-reason-block blocked"><dt>${limited?'本轮受限原因':'本轮阻断原因'}</dt><dd>${esc(execution.reason||'未记录具体原因，请查看运行过程。')}</dd></div>`:''}
     </dl><div class="jira-execution-machines"><div><span>监督机</span><strong>${esc(execution.machines?.supervisorAgentId?(execution.machines.supervisorRemark||'未填写备注'):'未记录分配')}${execution.machines?.supervisorDeleted?'（已删除）':''}</strong></div><div><span>执行机</span><strong>${esc(execution.machines?.executorAgentId?(execution.machines.executorRemark||'未填写备注'):'未记录分配')}${execution.machines?.executorDeleted?'（已删除）':''}</strong></div></div>${commits?`<div class="jira-execution-commits"><span>提交记录</span><div>${commits}</div></div>`:''}${execution.monitorUrl?`<a class="jira-execution-process" href="${esc(execution.monitorUrl)}" target="_blank" rel="noopener">查看本轮过程 <span aria-hidden="true">↗</span></a>`:''}`;
 }
 function jiraExecutionListHtml(row) {
@@ -425,7 +428,7 @@ function jiraPoolCommitsHtml(row) {
   return commits.length?`<div class="jira-pool-commits">${commits.map(c=>`<span><span class="jira-repository">${esc(c.repository)}</span><code>${esc(c.revision)}</code></span>`).join('')}</div>`:'<span class="jira-execution-empty">—</span>';
 }
 function jiraPoolRowHtml(row, scoped = false) {
-  const run={status:row.run_status,outcome:row.outcome,waitingFor:row.waitingFor,executionResult:row.executionResult};
+  const run={status:row.run_status,outcome:row.outcome,reasonCategory:row.reasonCategory,waitingFor:row.waitingFor,executionResult:row.executionResult};
   const labels={invalid:'已不符合条件',pending:'待分配',reserved:'启动中',bound:'已创建运行',consumed:'本次未派发',cancelled:'来源已失效'};
   const waiting=!row.run_status&&['pending','reserved'].includes(row.state);
   const collectedAt=row.collected_at||row.created_at;
@@ -443,14 +446,34 @@ function jiraPoolRowHtml(row, scoped = false) {
     <td data-label="执行轮数">${Number(row.executionCount??row.executions?.length??0)} 轮</td>
     <td data-label="执行记录" class="jira-executions-cell">${row.executions?.length?`<button class="jira-executions-view" type="button" data-pool-executions="${esc(row.id)}" aria-label="查看 ${esc(row.issue_key)} 的执行记录">查看</button>`:'<span class="jira-execution-empty">暂无记录</span>'}</td></tr>`;
 }
-function jiraProjectRowHtml(project) {
-  const groups = project.executorGroups || [];
-  const machines = groups.map(group =>
-    `<span>${esc(group.groupName || '分组暂不可用')} · 执行机 ${group.normal + group.debug} 台（普通 ${group.normal} · 调试 ${group.debug}）</span>`
-  );
-  return `<p><strong>${esc(project.project)}</strong><span>待分配 ${Number(project.pending)} · 执行中 ${Number(project.running)}</span>
-    ${machines.length === 1 ? machines[0] : ''}<small>最近采集 ${esc(time(project.lastCollectedAt))}</small></p>
-    ${machines.length > 1 ? `<div class="jira-project-groups">${machines.join('')}</div>` : ''}`;
+function jiraGroupRowsHtml(group) {
+  const pending = group.pendingSops.map(sop =>
+    `<div>${esc(sop.sopName || 'SOP 未记录')}（${Number(sop.count)} 张）</div>`
+  ).join('') || '—';
+  const count = group.runs.length;
+  const span = Math.max(count, 1);
+  const shared = `<th scope="rowgroup" rowspan="${span}">${esc(group.groupName || '分组未记录')}</th>
+    <td rowspan="${span}">${pending}</td><td rowspan="${span}">${count}</td>`;
+  const rows = group.runs.map((run, index) => {
+    const sop = esc(run.sopName || 'SOP 未记录');
+    const link = run.monitorUrl ? `<a href="${esc(run.monitorUrl)}" target="_blank" rel="noopener">${sop}</a>` : sop;
+    return `<tr>${index === 0 ? shared : ''}<td>${link}<small>${esc(run.issueKey)}</small></td>
+      <td>${esc(run.executorRemark || run.executorId || '未记录分配')}</td></tr>`;
+  });
+  return `<tbody>${rows.join('') || `<tr>${shared}<td>—</td><td>—</td></tr>`}</tbody>`;
+}
+function jiraGroupOverviewHtml(overview, open) {
+  if (!overview) return '<span class="jira-summary-label">分组汇总暂不可用</span>';
+  const groups = overview.groups;
+  const running = groups.reduce((total, group) => total + group.runs.length, 0);
+  return `<div><span>分组</span><strong>${groups.length}</strong></div>
+    <div><span>待分配工单</span><strong>${Number(overview.pending)}</strong></div>
+    <div><span>执行中</span><strong>${running}</strong></div>
+    ${groups.length ? `<details class="jira-project-list"${open ? ' open' : ''}><summary>分组明细</summary>
+      <div class="jira-table-scroll"><table class="jira-group-overview"><thead><tr>
+      <th>所在组</th><th>待分配 SOP（工单数）</th><th>执行中</th><th>当前执行的 SOP</th><th>执行机</th>
+      </tr></thead>${jiraPageSlice('projects', groups).map(jiraGroupRowsHtml).join('')}</table></div>
+      <div id="projectPager" class="jira-pagination"></div></details>` : ''}`;
 }
 async function loadJiraPool(before=undefined,{background=false}={}) {
   if(before===null){resetJiraPage("pool");resetJiraPage("projects");saveJiraListFilters()}
@@ -461,7 +484,7 @@ async function loadJiraPool(before=undefined,{background=false}={}) {
   const current=()=>request===poolRequest&&jiraView===view&&state.page==='jira'&&group===groupState.selected&&panel===$('#jiraPool');
   poolLoading=true;
   try {
-    const result=await api('/api/jira-pool?'+new URLSearchParams({groupId:group,...poolFilters,autoSelectSop:!poolSopInitialized,...jiraPageParams('pool'),collectionPage:1,collectionPageSize:1}));
+    const result=await api('/api/jira-pool?'+new URLSearchParams({groupId:group,...poolFilters,autoSelectSop:!poolSopInitialized,...jiraPageParams('pool'),includeCollections:false}));
     if(!current())return false;
     if(poolFilters.sopId&&!(result.sops||[]).some(s=>s.sopId===poolFilters.sopId)) {
       poolFilters={...poolFilters,sopId:''};poolSopInitialized=true;
@@ -480,9 +503,8 @@ async function loadJiraPool(before=undefined,{background=false}={}) {
     if(!background)$('#jiraBlockedReason')?.close();
     poolItems=result.items;
     updateJiraSopOptions('#poolSop',result.sops||[]);
-    const projects=result.projects||[];
     const projectsOpen=$('#poolProjects').querySelector('details')?.open;
-    $('#poolProjects').innerHTML=`<div><span>项目</span><strong>${projects.length}</strong></div><div><span>待分配工单</span><strong>${projects.reduce((sum,p)=>sum+Number(p.pending||0),0)}</strong></div><div><span>执行中</span><strong>${projects.reduce((sum,p)=>sum+Number(p.running||0),0)}</strong></div>${projects.length?`<details class="jira-project-list"${projectsOpen?' open':''}><summary>项目明细</summary>${jiraPageSlice('projects',projects).map(jiraProjectRowHtml).join('')}<div id="projectPager" class="jira-pagination"></div></details>`:''}`;
+    $('#poolProjects').innerHTML=jiraGroupOverviewHtml(result.groupOverview,projectsOpen);
     $('#poolItems').innerHTML=result.items.length?`<table class="jira-table jira-pool-table${poolFilters.sopId?' jira-pool-scoped':''}"><thead><tr><th>项目 / 工单</th><th>类型 / 优先级</th><th>开发人</th>${poolFilters.sopId?'':'<th>SOP 流程 / 来源</th>'}<th>最近采集</th><th>流程状态</th><th>提交编号</th><th>执行开始</th><th title="最近一轮实际执行的耗时，包含开始后的等待时间，不含开始前排队；按整分钟显示">最近运行耗时</th><th>执行轮数</th><th>执行记录</th></tr></thead><tbody>${result.items.map(row=>jiraPoolRowHtml(row,Boolean(poolFilters.sopId))).join('')}</tbody></table>`:'<div class="empty jira-empty"><strong>暂无符合条件的工单</strong><span>可调整筛选条件，或等待每分钟按账号自动采集更新。</span></div>';
     updateJiraPoolExecution();
     mountJiraPager('pool','#poolPager',result,()=>loadJiraPool());

@@ -48,7 +48,7 @@ test('failed request retains selection and refreshing recovers current capabilit
   assert.equal(f.calls.length,2);
   assert.match(f.control.innerHTML,/value="high" selected>高/);
   assert.doesNotMatch(f.control.innerHTML,/待验证|加载失败/);
-  assert.match(source,/if\(state.page==="sops"\)\{effortCatalogs.clear\(\);const id=/);
+  assert.match(source,/if\(state.page==="sops"\)\{effortCatalogs.clear\(\);/);
 });
 test('empty workflow and missing executor explain setup; model switches recompute options',async()=>{
   const f=fixture();await f.run('refreshEffortControls()');

@@ -74,9 +74,11 @@ public class JiraRunController {
       @RequestParam(defaultValue = "10") int pageSize,
       @RequestParam(required = false) Integer collectionPage,
       @RequestParam(defaultValue = "10") int collectionPageSize,
+      @RequestParam(defaultValue = "true") boolean includeCollections,
       @RequestParam(defaultValue = "false") boolean autoSelectSop) {
     if (!groupId.isEmpty()) java.util.UUID.fromString(groupId);
     if (before != null && before < 1) throw new IllegalArgumentException("分页参数无效。");
+    var collections = new JiraPagination(collectionPage, collectionPageSize);
     return pool.board(
         groupId,
         before,
@@ -85,7 +87,7 @@ public class JiraRunController {
         state,
         sopId,
         new JiraPagination(page, pageSize),
-        new JiraPagination(collectionPage, collectionPageSize),
+        includeCollections ? collections : null,
         autoSelectSop);
   }
 

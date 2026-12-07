@@ -4,6 +4,7 @@ import com.codexflow.configcenter.dto.RoleSaveRequest;
 import com.codexflow.configcenter.dto.RoleSummary;
 import com.codexflow.configcenter.dto.SopSaveRequest;
 import com.codexflow.configcenter.dto.SopStepRequest;
+import com.codexflow.configcenter.dto.SopSummary;
 import com.codexflow.configcenter.dto.TaskDefinitionSaveRequest;
 import java.util.List;
 import java.util.Set;
@@ -184,6 +185,11 @@ public class ConfigService {
       values =
           sops.findByDeletedFalseAndNameContainingIgnoreCaseOrderByCreatedAtDesc(normalize(query));
     return values.stream().map(json::sop).toList();
+  }
+
+  @Transactional(readOnly = true)
+  public List<SopSummary> listSopSummaries() {
+    return sops.summaries();
   }
 
   /** 根据 ID 获取包含完整步骤的 SOP。 */

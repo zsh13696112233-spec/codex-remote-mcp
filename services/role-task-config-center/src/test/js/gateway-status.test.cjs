@@ -7,16 +7,17 @@ const pages = ['groups', 'roles', 'sops', 'tasks', 'schedules', 'runs', 'jira', 
 
 function fixture(page) {
   const calls = [];
-  const gateway = {classList:{add(){}},textContent: '正在检查网关…'};
+  const gateway = {classList:{add(){},remove(){}},textContent: '正在检查网关…'};
   const context = vm.createContext({
-    state: {page, gatewayOnline: false}, document: {hidden: false},
+    state: {page, gatewayOnline: false}, document: {hidden: false,addEventListener(){}},groupState:{selected:''},
     $: () => gateway,
     api: async path => {calls.push(path); return path==='/api/gateway/ready'?{ready:true}:new Promise(()=>{});},
-    loadGroups: () => new Promise(() => {}),
+    loadGroups: () => new Promise(() => {}), loadSopEditor: () => new Promise(() => {}),
     renderGroupFilter() {}, fetchTargetTab: () => new Promise(() => {}),
     refreshMachineStatuses: async () => {},
     updateAgentRuntimeUi() {}, renderRuntimeStatus() {},
   });
+  if(page==='schedules')vm.runInContext(fs.readFileSync('src/main/resources/static/task-schedules.js','utf8'),context);
   vm.runInContext(source.slice(source.indexOf('function showGatewayStatus('), source.indexOf('async function loadBase(')), context);
   vm.runInContext(source.slice(source.indexOf('let pageRenderVersion='), source.indexOf('function catalogLabel(')), context);
   vm.runInContext(source.slice(source.indexOf('async function refreshAgentRuntimeStatuses('), source.indexOf('function agentPermissionProfiles(')), context);

@@ -33,6 +33,10 @@ import tools.jackson.databind.node.ObjectNode;
 @SpringBootTest
 class DingTalkStoreIntegrationTest extends com.codexflow.configcenter.GroupedFixtureSupport {
 
+  // 用例显式推进派发，隔离后台轮询对同一个网关模拟对象的并发调用。
+  @org.springframework.test.context.bean.override.mockito.MockitoBean(name = "taskScheduler")
+  org.springframework.scheduling.TaskScheduler taskScheduler;
+
   private String lastTaskName;
 
   @Autowired com.codexflow.configcenter.domain.JiraRequestStore jiraRequests;
@@ -73,7 +77,7 @@ class DingTalkStoreIntegrationTest extends com.codexflow.configcenter.GroupedFix
             .put("server", "http://jira.internal")
             .put("accountId", "private-account");
     binding.putObject("people").put("assignee", "经办甲").putArray("developers").add("开发乙");
-    var prepared = jiraRequests.prepare(requestId, binding).prepared();
+    var prepared = jiraRequests.prepare(requestId, taskId, binding).prepared();
     String workflow = prepared.workflowId();
     String sopName = prepared.payload().path("sopName").asText();
     assertThat(sopName).startsWith("钉钉SOP-");

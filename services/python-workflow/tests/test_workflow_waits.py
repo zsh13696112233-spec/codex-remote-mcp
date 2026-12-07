@@ -22,8 +22,9 @@ class WaitTests(unittest.TestCase):
         self.store = WorkflowStore(Path(self.temp.name) / "state.db")
         seed_agents(self.store, {"local": {"capabilities": ["supervisor", "executor"]}})
 
-    def start(self, single=False, manual=False):
+    def start(self, single=False, manual=False, version=2):
         spec = serial_workflow()
+        spec["resultProtocolVersion"] = version
         spec["advanceMode"] = "semi_automatic"
         spec["waitPolicy"] = {"version": 2} if manual else {"version": 1, "confirmationMinutes": 2, "blockedMinutes": 30}
         if single:
@@ -49,6 +50,31 @@ class WaitTests(unittest.TestCase):
         self.assertIsNone(execution_wait_view(None))
         self.assertNotIn("notificationContextId", _sidecar_workflow_view({"pendingAdvance": gate})["pendingAdvance"])
         self.assertIn("notificationContextId", gate)
+
+    def test_new_semi_protocol_uses_manual_wait_without_a_countdown(self):
+        spec = {**serial_workflow(), "advanceMode": "semi_automatic", "resultProtocolVersion": 7}
+        with self.assertRaisesRegex(ValueError, "人工确认"):
+            self.store.create_workflow({**spec, "waitPolicy": {"version": 1, "confirmationMinutes": 1, "blockedMinutes": 1}})
+        self.store.create_workflow(spec)
+        self.assertEqual(self.store.get_spec("serial-demo")["waitPolicy"], {"version": 2})
+
+    def test_external_condition_wait_is_replaced_by_successful_retry(self):
+        from workflow_outcomes import EXTERNAL_LIMIT
+        self.start(single=True, manual=True, version=7)
+        value = result("blocked")
+        del value["document"]
+        value.update(documents=[], reasonCategory=EXTERNAL_LIMIT)
+        gate = self.sync(value)
+        self.assertEqual((gate["kind"], gate["reasonCategory"]), ("blocked", EXTERNAL_LIMIT))
+        self.assertIsNone(self.store.get_workflow("serial-demo")["termination"])
+        self.store.claim_policy_wait("serial-demo", gate["gateId"], "retry")
+        self.store.prepare_wait_execution("serial-demo", gate["gateId"])
+        self.store.attach_node_job("serial-demo", "a", {"job_id": "job-a", "thread_id": "thread-a", "status": "running"})
+        value.update(outcome="success", reason="", reasonCategory="not_applicable")
+        next_gate = self.sync(value)
+        self.assertEqual(next_gate["kind"], "finish")
+        self.assertNotIn("reasonCategory", next_gate)
+        self.assertIsNone(self.store.get_workflow("serial-demo")["termination"])
 
     def test_concurrent_clicks_keep_one_winning_context(self):
         from concurrent.futures import ThreadPoolExecutor

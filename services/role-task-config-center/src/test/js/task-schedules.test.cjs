@@ -5,7 +5,7 @@ const vm=require('node:vm');
 const path=require('node:path');
 
 function fixture({machineError=false}={}){
-  const fields=['name','sopId','taskDefinitionId','mode','dailyTime','intervalMinutes','enabled','groupId'];
+  const fields=['name','sopId','taskDefinitionId','mode','windowStart','windowEnd','dailyTime','intervalMinutes','enabled','groupId'];
   const element=()=>({value:'',innerHTML:'',checked:false,disabled:false,required:false,textContent:'',classList:{toggle(){},remove(){}},insertAdjacentHTML(where,text){this.innerHTML+=text}});
   const controls=Object.fromEntries(fields.map(name=>[name,element()]));
   const nodes=new Map();
@@ -58,4 +58,16 @@ test('one minute interval can be edited and submitted',async()=>{
   await form.onsubmit({preventDefault(){}});
   const payload=JSON.parse(requests.find(x=>x.options).options.body);
   assert.equal(payload.intervalMinutes,1);
+});
+
+test('window editor restores both times and sends no interval',async()=>{
+  const {form,requests,run}=fixture();
+  await run(`openSchedule({id:'r',groupId:'g',sopId:'s',taskDefinitionId:'t',mode:'window',windowStart:'22:00',windowEnd:'02:00'})`);
+  assert.equal(form.intervalMinutes.disabled,true);
+  assert.equal(form.windowStart.required,true);
+  assert.equal(form.windowEnd.value,'02:00');
+  await form.onsubmit({preventDefault(){}});
+  const payload=JSON.parse(requests.find(x=>x.options).options.body);
+  assert.deepEqual([payload.windowStart,payload.windowEnd,payload.intervalMinutes,payload.dailyTime],['22:00','02:00',null,null]);
+  assert.match(run(`scheduleTimeLabel({mode:'window',windowStart:'22:00',windowEnd:'02:00'})`),/次日 02:00/);
 });

@@ -242,7 +242,10 @@ final class DingTalkWaitingCard {
       String id = node.path("id").asText();
       if (id.equals(gate.path("completedNodeId").asText()))
         result
-            .append("blocked".equals(gate.path("kind").asText()) ? "遇到阻碍：" : "已完成：")
+            .append(
+                DingTalkResultText.externalConditionLimited(gate)
+                    ? "外部条件受限："
+                    : "blocked".equals(gate.path("kind").asText()) ? "遇到阻碍：" : "已完成：")
             .append(label)
             .append("\n\n");
       if (id.equals(gate.path("nextNodeId").asText())) result.append("下一步：").append(label);

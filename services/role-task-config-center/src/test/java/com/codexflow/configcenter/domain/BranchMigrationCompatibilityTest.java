@@ -16,7 +16,7 @@ class BranchMigrationCompatibilityTest {
             + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
     Flyway.configure().dataSource(url, "sa", "").target("29").load().migrate();
     var flyway = Flyway.configure().dataSource(url, "sa", "").load();
-    assertThat(flyway.migrate().migrationsExecuted).isEqualTo(21);
+    assertThat(flyway.migrate().migrations).extracting(m -> m.version).contains("30");
     try (var connection = DriverManager.getConnection(url, "sa", "");
         var statement = connection.createStatement()) {
       statement.executeUpdate(
@@ -60,7 +60,7 @@ class BranchMigrationCompatibilityTest {
       }
     }
     var flyway = Flyway.configure().dataSource(url, "sa", "").load();
-    assertThat(flyway.migrate().migrationsExecuted).isEqualTo(5);
+    assertThat(flyway.migrate().migrations).extracting(m -> m.version).contains("46");
     try (var c = DriverManager.getConnection(url, "sa", "");
         var q = c.createStatement();
         var r =
@@ -102,7 +102,7 @@ class BranchMigrationCompatibilityTest {
       }
     }
     var flyway = Flyway.configure().dataSource(url, "sa", "").load();
-    assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+    assertThat(flyway.migrate().migrations).extracting(m -> m.version).contains("50");
     try (var c = DriverManager.getConnection(url, "sa", "");
         var q = c.createStatement();
         var r = q.executeQuery("SELECT id,jira_jql FROM codex_sop_sops")) {

@@ -15,6 +15,15 @@ final class DingTalkResultText {
 
   static final String CODEX_FAILURE = "Codex 上游模型服务过载";
 
+  static boolean externalConditionLimited(JsonNode result) {
+    return "external_condition_limited".equals(result.path("reasonCategory").asText());
+  }
+
+  static String terminationTitle(JsonNode termination) {
+    if (externalConditionLimited(termination)) return "外部条件受限";
+    return "blocked".equals(termination.path("outcome").asText()) ? "因阻断结束" : "无待处理任务，已结束";
+  }
+
   static boolean codexFailure(JsonNode snapshot) {
     if (snapshot.path("termination").isObject()) return false;
     if (CODEX_FAILURE.equals(snapshot.path("error").asText())) return true;

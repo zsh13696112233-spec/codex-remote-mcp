@@ -60,11 +60,6 @@ async function loadRuntime({preserveOnFailure=false}={}){
 }
 async function loadBase(page=state.page){
   if(page==="tasks")state.tasks=await api("/api/task-definitions");
-  else if(page==="sops"){
-    const [roles,sops]=await Promise.all([api("/api/roles"),api("/api/sops"),loadRuntime()]);
-    state.roles=roles;state.sops=sops;
-    state.jiraAccounts=(await api("/api/jira-accounts")).accounts;
-  }
 }
 function roleTable(roles){
   return `<div class="group-table-wrap"><table class="group-table role-table" aria-label="角色列表">
@@ -249,8 +244,33 @@ function renderRuntimeStatus(){
   </section>`;
 }
 
+async function loadSopEditor(current,refreshDraft){
+  const draft=state.sop.draft,fingerprint=draftFingerprint();
+  sopJiraEditor=null;
+  const [summaries,roles]=await Promise.all([
+    api("/api/sops/summaries"),api("/api/roles"),loadGroups("/api/agent-groups",current)
+  ]);
+  if(!current())return;
+  const visible=summaries.filter(groupMatches);
+  const selected=visible.find(s=>s.id===draft?.id);
+  const replace=refreshDraft||!draft||(draft.id&&!selected);
+  let detail=null;
+  if(replace && (selected||visible[0])){
+    detail=await api(`/api/sops/${encodeURIComponent((selected||visible[0]).id)}`);
+    if(!current())return;
+  }
+  state.sops=summaries;state.roles=roles;
+  const counts=new Map();
+  for(const s of summaries)counts.set(s.groupId,(counts.get(s.groupId)||0)+1);
+  for(const g of groupState.items)g.sopCount=counts.get(g.id)||0;
+  if(replace && state.sop.draft===draft && draftFingerprint()===fingerprint){
+    if(detail)setDraft(detail);
+    else state.sop.draft=null;
+  }
+}
+
 let pageRenderVersion=0;
-async function render({reload=true}={}){
+async function render({reload=true,refreshDraft=false}={}){
   if(reload)void loadGatewayReady();
   if(state.page!=="machines"&&typeof leaveMachines==="function")leaveMachines();
   const version=++pageRenderVersion,page=state.page;
@@ -266,7 +286,9 @@ async function render({reload=true}={}){
     const counts=new Map();
     for(const role of roles)counts.set(role.groupId,(counts.get(role.groupId)||0)+1);
     for(const group of groupState.items)group.roleCount=counts.get(group.id)||0;
-  }else if(reload&&page!=="dingtalk"&&page!=="dingtalk-targets")await loadGroups("/api/groups",current);
+  }else if(reload&&page==="sops"){
+    await loadSopEditor(current,refreshDraft);
+  }else if(reload&&page!=="dingtalk"&&page!=="dingtalk-targets")await loadGroups(page==="jira"?"/api/agent-groups":"/api/groups",current);
   if(!current())return;
   $("#sopPicker").hidden=page!=="sops";
   if(state.page==="machines"){await renderMachines();return}
@@ -292,7 +314,8 @@ async function render({reload=true}={}){
     }
     return;
   }
-  if(reload&&page!=="roles"){if(page==="runtime")await loadRuntime();else await loadBase(page)}
+  if(reload&&page==="runtime")await loadRuntime();
+  if(reload&&page==="tasks")await loadBase(page);
   if(!current())return;
   if(state.page==="runtime"){
     $(".toolbar").classList.add("hidden");
@@ -300,7 +323,6 @@ async function render({reload=true}={}){
   }
   if(state.page==="sops"){
     $(".toolbar").classList.add("hidden");
-    if(!state.sop.draft&&visibleSops().length)setDraft(visibleSops()[0]);
     renderSopWorkspace();return;
   }
   $(".toolbar").classList.remove("hidden");
@@ -403,14 +425,14 @@ function normalizeStep(s){const permissionProfile=s.permissionProfile||(s.writeE
 function setDraft(sop){
   const jiraFields=jiraFieldsFromQuery(sop.jira?.jql);
   const copy={...blankSop(),...sop,jiraEnabled:!!sop.jira,jiraJql:sop.jira?.jql||"",jiraProject:jiraFields?.project||"",jiraStatus:jiraFields?.status||"待办",jiraRoles:jiraFields?.roles??"Planner",jiraIssueType:jiraFields?.issueType??"sub-bug",jiraAccount:sop.jira?.account||"",jiraConnectionId:sop.jira?.connectionId||"",dispatchMode:"group",legacyFixed:!!sop.id&&sop.dispatchMode!=="group",supervisorAgentId:"",steps:(sop.steps||[]).map(s=>normalizeStep({...s,agentId:"",workingDirectory:""}))};
-  state.sop.draft=copy;state.sop.selectedNodeId=copy.steps[0]?._clientId||null;state.sop.tab="workflow";state.sop.baseline=draftFingerprint(copy);
+  state.sop.original=sop.id?sop:null;state.sop.draft=copy;state.sop.selectedNodeId=copy.steps[0]?._clientId||null;state.sop.tab="workflow";state.sop.baseline=draftFingerprint(copy);
 }
 function sopPayload(d=state.sop.draft){return{jira:d.jiraEnabled?{jql:sopJiraQuery(d),connectionId:d.jiraConnectionId||""}:null,groupId:d.groupId,name:d.name.trim(),description:(d.description||"").trim(),dispatchMode:"group",supervisorTimeoutSec:Number(d.supervisorTimeoutSec),advanceMode:d.advanceMode||"automatic",dingtalkShowExecutionDetails:d.dingtalkShowExecutionDetails===true,defaultStepModel:d.defaultStepModel,defaultStepReasoningEffort:d.defaultStepReasoningEffort||null,enabled:d.enabled!==false,steps:d.steps.map(s=>({id:s.id||undefined,displayName:(s.displayName||"").trim(),roleId:s.roleId,instruction:(s.instruction||"").trim(),expectedOutput:(s.expectedOutput||DEFAULT_EXPECTED_OUTPUT).trim(),permissionProfile:s.permissionProfile||"read_only",writeEnabled:(s.permissionProfile||"read_only")!=="read_only",modelOverride:s.modelOverride||null,reasoningEffortOverride:s.reasoningEffortOverride||null,timeoutSec:Number(s.timeoutSec),skills:[...(s.skills||[])],mcps:[...(s.mcps||[])]}))}}
 function draftFingerprint(d=state.sop.draft){return d?JSON.stringify(sopPayload(d)):""}
 function isSopDirty(){return !!state.sop.draft&&draftFingerprint()!==state.sop.baseline}
 function confirmDiscard(){return !isSopDirty()||confirm("当前工作流有未保存的修改，确定放弃吗？")}
 function discardSopChanges(){
-  const saved=state.sops.find(s=>s.id===state.sop.draft?.id);
+  const saved=state.sop.original;
   if(saved)setDraft(saved);else{state.sop.draft=null;state.sop.baseline="";state.sop.selectedNodeId=null;state.sop.tab="workflow"}
 }
 function selectedStep(){return state.sop.draft?.steps.find(s=>s._clientId===state.sop.selectedNodeId)||null}
@@ -454,7 +476,7 @@ $('#sopPicker').addEventListener('click',e=>{
 });
 function sopListHtml(){
   if(!visibleSops().length)return `<div class="sop-list-empty"><b>还没有工作流</b><span>点击上方“＋”开始创建</span></div>`;
-  return visibleSops().map(s=>`<article class="sop-list-item ${state.sop.draft?.id===s.id?"active":""}"><div>${groupCheckbox(s)}<strong>${esc(s.name)}</strong>${status(s)}</div><div>${groupMark(s)}</div><small>${s.steps.length} 个步骤 · ${time(s.updatedAt)}</small><button data-sop-delete="${esc(s.id)}" title="删除工作流">删除</button></article>`).join("");
+  return visibleSops().map(s=>`<article class="sop-list-item ${state.sop.draft?.id===s.id?"active":""}"><div>${groupCheckbox(s)}<strong>${esc(s.name)}</strong>${status(s)}</div><div>${groupMark(s)}</div><small>${s.stepCount} 个步骤 · ${time(s.updatedAt)}</small><button data-sop-delete="${esc(s.id)}" title="删除工作流">删除</button></article>`).join("");
 }
 function rolePaletteHtml(){
   const enabled=state.roles.filter(r=>r.enabled&&r.groupId&&r.groupId===state.sop.draft?.groupId);
@@ -551,10 +573,10 @@ async function refreshAgentRuntimeStatuses(){
   if(document.hidden)return;
   void loadGatewayReady();
   if(state.page==="machines"){await refreshMachineStatuses();return}
-  if(!["sops","runtime"].includes(state.page)||state.agentRefreshInFlight)return;
+  if(state.page!=="runtime"||state.agentRefreshInFlight)return;
   state.agentRefreshInFlight=true;
   try{await loadRuntime({preserveOnFailure:true})}finally{state.agentRefreshInFlight=false}
-  if(state.page==="runtime")renderRuntimeStatus();else updateAgentRuntimeUi();
+  if(state.page==="runtime")renderRuntimeStatus();
 }
 function agentPermissionProfiles(agentId){
   const agent=state.agents.find(a=>a.agentId===agentId);if(!agent)return["read_only"];
@@ -622,7 +644,7 @@ async function saveSop(){
   document.querySelectorAll("body>aside,main").forEach(el=>el.inert=true);
   try{
   const d=state.sop.draft,saved=await api(d.id?`/api/sops/${d.id}`:"/api/sops",{method:d.id?"PUT":"POST",body:JSON.stringify(sopPayload())});
-  await loadGroups();renderGroupFilter();await loadBase();setDraft(saved);renderSopWorkspace();toast("SOP 工作流已保存");
+  setDraft(saved);await render();toast("SOP 工作流已保存");
   }finally{state.sop.saving=false;document.querySelectorAll("body>aside,main").forEach(el=>el.inert=false);if(saveButton)saveButton.textContent="保存工作流";}
 }
 let sopSelectionVersion=0;
@@ -690,7 +712,7 @@ $("#content").addEventListener("click",async e=>{
       if(a==="runs")showRuns(id,action.dataset.name);return;
     }
     const del=e.target.closest("[data-sop-delete]");
-    if(del){e.stopPropagation();const id=del.dataset.sopDelete;if(del.disabled||!confirm("确定删除这个 SOP 工作流？"))return;del.disabled=true;try{await api(`/api/sops/${id}`,{method:"DELETE"});if(state.sop.draft?.id===id){state.sop.draft=null;state.sop.baseline=""}await loadGroups();renderGroupFilter();await loadBase();if(!state.sop.draft&&visibleSops().length)setDraft(visibleSops()[0]);renderSopWorkspace();toast("SOP 已删除")}finally{del.disabled=false}return}
+    if(del){e.stopPropagation();const id=del.dataset.sopDelete;if(del.disabled||!confirm("确定删除这个 SOP 工作流？"))return;del.disabled=true;try{await api(`/api/sops/${id}`,{method:"DELETE"});if(state.sop.draft?.id===id){state.sop.draft=null;state.sop.baseline=""}await render();toast("SOP 已删除")}finally{del.disabled=false}return}
     if(e.target.matches("[data-group-item]"))return;
     if(e.target.closest("[data-sop-new]")){startNewSop();return}
     if(e.target.closest("[data-sop-save]")){await saveSop();return}
@@ -722,7 +744,11 @@ $("#content").addEventListener("change",async e=>{
   if(handleSopJiraChange(e))return;
   if(e.target.matches("[data-target-enabled]")){const card=e.target.closest("[data-target-id]"),target=state.dingtalkTargets.find(x=>x.id===card?.dataset.targetId);if(target?.targetType==="PERSON"){const previous=target.enabled;e.target.disabled=true;try{const saved=await api(`/api/dingtalk/targets/${target.id}`,{method:"PUT",body:JSON.stringify({displayName:target.displayName,enabled:e.target.checked})});Object.assign(target,saved);toast("人员启用状态已自动保存")}catch(x){e.target.checked=previous;toast(x.message)}finally{e.target.disabled=!target.available}return}}
   if(e.target.dataset.sopField||e.target.dataset.nodeField)queueMicrotask(refreshEffortControls);
-  const sf=e.target.dataset.sopField;if(sf&&state.sop.draft){updateField(e.target,state.sop.draft,sf);if(sf==="groupId"||sf==="advanceMode"||sf==="jiraEnabled"){renderSopWorkspace();return}syncDirtyUi();return}
+  const sf=e.target.dataset.sopField;if(sf&&state.sop.draft){updateField(e.target,state.sop.draft,sf);if(sf==="jiraEnabled"){
+    sopJiraEditor=null;renderSopWorkspace();
+    if(state.sop.draft.jiraEnabled)await openSopJiraEditor();
+    return
+  }if(sf==="groupId"||sf==="advanceMode"){renderSopWorkspace();return}syncDirtyUi();return}
   const nf=e.target.dataset.nodeField,step=selectedStep();if(nf&&step){updateField(e.target,step,nf);if(nf==="permissionProfile")step.writeEnabled=step.permissionProfile!=="read_only";if(nf==="agentId"&&!agentPermissionProfiles(step.agentId).includes(step.permissionProfile)){step.permissionProfile="read_only";step.writeEnabled=false;renderSopWorkspace();return}syncDirtyUi()}
 });
 $("#content").addEventListener("dragstart",e=>{
@@ -796,7 +822,7 @@ async function showRuns(id, name, page = 0, status = "") {
     page = result.page;
     runHistory.page = page;
     const labels = {submitting:"正在提交",queued:"等待开始",running:"正在进行",cancelling:"正在停止",completed:"已完成",failed:"未完成",cancelled:"已停止",submit_failed:"提交失败"};
-    $("#runList").innerHTML = (list.length ? list.map(r => `<div class="run"><div class="run-history-heading"><b>${esc(r.workflowId)}</b> <span class="badge" data-status="${esc(r.status)}">${esc((r.termination ? (["completed","failed","cancelled"].includes(r.status) ? (r.termination.outcome === "blocked" ? "因阻断结束" : "无待处理任务，已结束") : "正在结束") : labels[r.status]) || "状态未知")}</span></div><p class="meta">启动时间：${time(r.submittedAt)}${r.sourceWorkflowId ? ` · 重试自 ${esc(r.sourceWorkflowId)}` : ""}</p><div class="actions"><a class="run-monitor" href="${esc(r.monitorUrl)}" target="_blank" rel="noopener">查看监控 ↗</a><button type="button" data-allocation="${esc(r.workflowId)}">机器分配</button><button type="button" data-blocked-status="${esc(r.workflowId)}">结束通知详情</button><button ${!r.groupId?'disabled title="旧运行请使用最新配置重新运行"':''} data-retry="${esc(r.workflowId)}">按原快照重试</button>${["queued","running","submitting"].includes(r.status) ? `<button data-cancel="${esc(r.workflowId)}" title="当前步骤执行中不支持取消，请在步骤结束后操作">取消</button>` : ""}</div></div>`).join("") : `<div class="empty">${status ? '暂无符合该状态的运行记录' : '暂无运行记录'}</div>`)
+    $("#runList").innerHTML = (list.length ? list.map(r => `<div class="run"><div class="run-history-heading"><b>${esc(r.workflowId)}</b> <span class="badge" data-status="${esc(r.status)}">${esc((r.termination ? (["completed","failed","cancelled"].includes(r.status) ? (r.termination.reasonCategory === "external_condition_limited" ? "外部条件受限" : r.termination.outcome === "blocked" ? "因阻断结束" : "无待处理任务，已结束") : "正在结束") : labels[r.status]) || "状态未知")}</span></div><p class="meta">启动时间：${time(r.submittedAt)}${r.sourceWorkflowId ? ` · 重试自 ${esc(r.sourceWorkflowId)}` : ""}</p><div class="actions"><a class="run-monitor" href="${esc(r.monitorUrl)}" target="_blank" rel="noopener">查看监控 ↗</a><button type="button" data-allocation="${esc(r.workflowId)}">机器分配</button><button type="button" data-blocked-status="${esc(r.workflowId)}">结束通知详情</button><button ${!r.groupId?'disabled title="旧运行请使用最新配置重新运行"':''} data-retry="${esc(r.workflowId)}">按原快照重试</button>${["queued","running","submitting"].includes(r.status) ? `<button data-cancel="${esc(r.workflowId)}" title="当前步骤执行中不支持取消，请在步骤结束后操作">取消</button>` : ""}</div></div>`).join("") : `<div class="empty">${status ? '暂无符合该状态的运行记录' : '暂无运行记录'}</div>`)
       + `<div class="run-history-pagination"><span>共 ${result.total} 条 · 第 ${page + 1} / ${totalPages} 页</span><div class="actions"><button type="button" data-history-page="${page - 1}" ${page === 0 ? "disabled" : ""}>上一页</button><label>跳至 <input id="runHistoryPage" required type="number" min="1" max="${Math.min(totalPages,100001)}" value="${page + 1}" aria-label="跳转页码"> 页</label><button type="button" data-history-jump>跳转</button><button type="button" data-history-page="${page + 1}" ${page + 1 >= totalPages ? "disabled" : ""}>下一页</button></div></div>`;
   } catch (error) {
     if (request === runHistory.request) $("#runList").innerHTML = `<div class="empty">${esc(error.message)} <button data-history-page="${page}">重新加载</button></div>`;
@@ -863,7 +889,7 @@ async function navigateToPage(b,retry=false){
 }
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>navigateToPage(b));
 $("#create").onclick=()=>state.page==="jira-accounts"?editJiraAccount():state.page==="groups"?editGroup():state.page==="roles"?openRole():state.page==="sops"?startNewSop():state.page==="tasks"?openTask():state.page==="schedules"?openSchedule().catch(e=>toast(e.message)):null;
-$("#refresh").onclick=async()=>{if(state.page==="sops"&&!confirmDiscard())return;try{if(state.page==="sops"){effortCatalogs.clear();const id=state.sop.draft?.id;await loadGroups();renderGroupFilter();await loadBase();if(id&&state.sops.some(s=>s.id===id))setDraft(await api(`/api/sops/${id}`));else if(visibleSops().length)setDraft(visibleSops()[0]);else state.sop.draft=null;renderSopWorkspace()}else await render()}catch(e){toast(e.message)}};
+$("#refresh").onclick=async()=>{if(state.page==="sops"&&!confirmDiscard())return;try{if(state.page==="sops"){effortCatalogs.clear();await render({refreshDraft:true})}else await render()}catch(e){toast(e.message)}};
 window.addEventListener("beforeunload",e=>{if(isSopDirty()){e.preventDefault();e.returnValue=""}});
 setInterval(refreshAgentRuntimeStatuses,10000);
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)refreshAgentRuntimeStatuses()});

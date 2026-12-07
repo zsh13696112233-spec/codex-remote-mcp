@@ -810,12 +810,14 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
     def create_workflow(self, value: dict[str, Any]) -> dict[str, Any]:
         spec = self.normalize_spec(value)
         version = value.get("resultProtocolVersion", 2)
-        if type(version) is not int or version not in (1, 2, 3, 4, 5):
+        if type(version) is not int or version not in (1, 2, 3, 4, 5, 6, 7):
             raise ValueError("步骤结果协议版本无效。")
-        if version == 3 and spec["advanceMode"] != "automatic":
-            raise ValueError("版本3仅适用于全自动运行。")
-        if version in (4, 5) and spec["advanceMode"] != "semi_automatic":
+        if version in (3, 6) and spec["advanceMode"] != "automatic":
+            raise ValueError(f"版本{version}仅适用于全自动运行。")
+        if version in (4, 5, 7) and spec["advanceMode"] != "semi_automatic":
             raise ValueError(f"版本{version}仅适用于半自动运行。")
+        if version == 7 and spec.setdefault("waitPolicy", {"version": 2})["version"] != 2:
+            raise ValueError("新版半自动运行须使用人工确认等待策略。")
         spec["resultProtocolVersion"] = version
         grouped = spec.get("dispatchMode") == "group"
         if grouped:
@@ -1539,7 +1541,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             return resolve(connection, decode(row))
 
     def poll_workflow(self, workflow_id: str, known_revision: str | None = None,
-                      known_results: list[int] | None = None) -> dict[str, Any]:
+                      known_results: list[int] | None = None, *, monitor: bool = False) -> dict[str, Any]:
         """无变化时只查询版本与事件游标，不加载步骤正文及附件元数据。"""
         with self._connect() as connection:
             row = connection.execute(
@@ -1556,7 +1558,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
         if revision == known_revision:
             return {"unchanged": True, "revision": revision, "lastEventSequence": row[1]}
         # 先读版本再读快照；并发写入最多导致下一次多取一次，不会遗漏变化。
-        snapshot = self.get_workflow(workflow_id, known_results=known_results)
+        snapshot = self.get_workflow(workflow_id, known_results=known_results, monitor=monitor)
         snapshot["revision"] = revision
         return snapshot
 
@@ -1572,7 +1574,8 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             ).fetchall()
         return {row[0]: row[1] for row in rows}
 
-    def get_workflow(self, workflow_id: str, *, known_results: list[int] | None = None) -> dict[str, Any]:
+    def get_workflow(self, workflow_id: str, *, known_results: list[int] | None = None,
+                     monitor: bool = False) -> dict[str, Any]:
         with self._connect() as connection:
             connection.execute("BEGIN")
             workflow = connection.execute(
@@ -1610,6 +1613,13 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 """,
                 (known_results is not None, known_results is not None, workflow_id),
             ).fetchall()
+            executor_ips = {}
+            if monitor and workflow["status"] in ("running", "cancelling"):
+                executor_ips = dict(connection.execute(
+                    """SELECT n.node_id,e.ip FROM workflow_nodes n
+                       JOIN registered_agents e ON e.id=n.agent_id AND e.deleted_at IS NULL
+                       WHERE n.workflow_id=? AND n.status IN ('queued','running','cancelling')""",
+                    (workflow_id,)))
             revisions = {row["node_id"]: row["revision"] for row in connection.execute(
                 "SELECT node_id, revision FROM workflow_node_revisions WHERE workflow_id = ?", (workflow_id,)
             ).fetchall()}
@@ -1635,16 +1645,16 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             from workflow_documents import view as document_view, METADATA_COLUMNS
             document_views = {}
             document_summary = []
-            if workflow["advance_mode"] == "automatic" and workflow["result_protocol_version"] == 3:
+            if workflow["advance_mode"] == "automatic" and workflow["result_protocol_version"] in (3, 6):
                 from workflow_documents import automatic_views
                 document_views, document_summary = automatic_views(connection, workflow_id, node_rows)
             if workflow["advance_mode"] == "semi_automatic":
-                document_nodes = node_rows if workflow["result_protocol_version"] == 5 else node_rows[:1] if len(node_rows) > 1 else []
+                document_nodes = node_rows if workflow["result_protocol_version"] in (5, 7) else node_rows[:1] if len(node_rows) > 1 else []
                 for document_node in document_nodes:
                     rows = connection.execute(
                         f"SELECT {METADATA_COLUMNS} FROM workflow_documents WHERE workflow_id=? AND node_id=? AND removed=0 "
                         "ORDER BY CASE WHEN source_key='@main' THEN 0 ELSE 1 END, rowid"
-                        + ("" if workflow["result_protocol_version"] in (4, 5) else " LIMIT 1"),
+                        + ("" if workflow["result_protocol_version"] in (4, 5, 7) else " LIMIT 1"),
                         (workflow_id, document_node["node_id"])).fetchall()
                     document_views[document_node["node_id"]] = [document_view(row) for row in rows]
             last_sequence = connection.execute(
@@ -1670,7 +1680,8 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             pending_advance_row = connection.execute(
                 """
                 SELECT gate_id, completed_node_id, next_node_id, status,
-                       expires_at, held_at, confirmed_at, notified_at, kind, result_notification_context_id
+                       expires_at, held_at, confirmed_at, notified_at, kind, result_notification_context_id,
+                       json_extract(business_result_json, '$.reasonCategory') AS reason_category
                 FROM workflow_advance_gates
                 WHERE workflow_id = ?
                   AND ((status = 'pending' AND (expires_at > ? OR kind != 'legacy')) OR status IN ('held','executing','closing','finishing'))
@@ -1686,6 +1697,8 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             )
         nodes = [self._node_snapshot(row) for row in node_rows]
         for row, node in zip(node_rows, nodes):
+            if node["id"] in executor_ips:
+                node["executorIp"] = executor_ips[node["id"]]
             node["canContinueChat"] = row["position"] in chat_positions
             node["documents"] = document_views.get(node["id"], [])
             node["resultRevision"] = revisions.get(node["id"], 0)
@@ -1951,7 +1964,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 result = view(row, body=True)
                 step = connection.execute("SELECT display_name,position FROM workflow_nodes WHERE workflow_id=? AND node_id=?", (workflow_id,row["node_id"])).fetchone()
                 result.update(stepName=step["display_name"], stepNumber=step["position"] + 1)
-                if connection.execute("SELECT 1 FROM workflows WHERE workflow_id=? AND result_protocol_version=3", (workflow_id,)).fetchone():
+                if connection.execute("SELECT 1 FROM workflows WHERE workflow_id=? AND result_protocol_version IN (3,6)", (workflow_id,)).fetchone():
                     from workflow_documents import ordered_nodes
                     nodes = connection.execute("SELECT node_id,depends_on_json FROM workflow_nodes WHERE workflow_id=? ORDER BY position", (workflow_id,)).fetchall()
                     result['stepNumber'] = next(index for index, node in enumerate(ordered_nodes(nodes), 1) if node['node_id'] == row['node_id'])
@@ -2514,6 +2527,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             "nextNodeId": row["next_node_id"] or None,
             "state": ("busy" if row["status"] in {"executing", "closing", "finishing"} else "held" if row["status"] == "held" else "countdown"),
             "kind": row["kind"],
+            **({"reasonCategory": row["reason_category"]} if row["reason_category"] else {}),
             "nodeId": row["completed_node_id"],
             "availableActions": (["confirm", "hold"] if row["kind"] == "legacy" else ["retry", "hold", "stop"] if row["kind"] == "blocked" else ["confirm", "hold", "stop"]) if row["status"] in {"pending", "held"} else [],
             "expiresAt": row["expires_at"],
@@ -2632,7 +2646,8 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             row = connection.execute(
                 """
                 SELECT gate_id, completed_node_id, next_node_id, status,
-                       expires_at, held_at, confirmed_at, notified_at, kind, result_notification_context_id
+                       expires_at, held_at, confirmed_at, notified_at, kind, result_notification_context_id,
+                       json_extract(business_result_json, '$.reasonCategory') AS reason_category
                 FROM workflow_advance_gates
                 WHERE workflow_id = ? AND next_node_id = ?
                   AND status IN ('pending', 'held')
@@ -3364,9 +3379,9 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             if workflow["status"] in {"completed", "failed", "cancelled"}:
                 release_if_stopped(connection, workflow_id)
                 return
-            if workflow["result_protocol_version"] in (1, 2, 3, 4, 5) and old["status"] in TERMINAL_NODE_STATUSES | {"waiting"}:
+            if workflow["result_protocol_version"] in (1, 2, 3, 4, 5, 6, 7) and old["status"] in TERMINAL_NODE_STATUSES | {"waiting"}:
                 return
-            if workflow["result_protocol_version"] in (1, 2, 3, 4, 5) and status == "completed":
+            if workflow["result_protocol_version"] in (1, 2, 3, 4, 5, 6, 7) and status == "completed":
                 if old["job_id"] and snapshot.get("job_id") != old["job_id"]:
                     raise RuntimeError("步骤执行版本缺失或已变化。")
                 for key in ("thread_id", "turn_id"):
@@ -3376,7 +3391,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 from jira_pool import record_rework
                 record_rework(connection, workflow_id, utc_now())
             outcome = None
-            if status == "completed" and workflow["result_protocol_version"] in (1, 2, 3, 4, 5):
+            if status == "completed" and workflow["result_protocol_version"] in (1, 2, 3, 4, 5, 6, 7):
                 from workflow_outcomes import validate
                 try:
                     jira = connection.execute("SELECT issue_key FROM workflow_jira_runs WHERE workflow_id=?", (workflow_id,)).fetchone()
@@ -3396,7 +3411,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                     if outcome["outcome"] == "blocked":
                         status = "failed"
                         snapshot["error"] = outcome["reason"]
-            if outcome is not None and workflow["result_protocol_version"] in (4, 5) and outcome["documents"] and not self.document_enabled(workflow_id, node_id):
+            if outcome is not None and workflow["result_protocol_version"] in (4, 5, 7) and outcome["documents"] and not self.document_enabled(workflow_id, node_id):
                 raise ValueError("当前步骤不采集文档。")
             if outcome is not None and outcome["jiraComment"]["issueKey"].strip():
                 # 与正式结果同一事务保存展示信息；不从总结猜测，也不改变流程决定。
@@ -3408,12 +3423,12 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                     context = {"issueKey": issue_key, "developerStatus": "not_applicable", "developerName": ""}
                     connection.execute("UPDATE workflows SET jira_context_json=? WHERE workflow_id=?",
                                        (json.dumps(context, ensure_ascii=False), workflow_id))
-            if outcome is not None and (workflow["result_protocol_version"] == 3 or
-                    (workflow["result_protocol_version"] in (4, 5) and self.document_enabled(workflow_id, node_id))):
+            if outcome is not None and (workflow["result_protocol_version"] in (3, 6) or
+                    (workflow["result_protocol_version"] in (4, 5, 7) and self.document_enabled(workflow_id, node_id))):
                 from workflow_documents import save_many
                 if outcome['documents'] and not snapshot.get('documents'):
                     raise ValueError('步骤已交付文档，但缺少文档采集结果。')
-                if workflow["result_protocol_version"] in (4, 5):
+                if workflow["result_protocol_version"] in (4, 5, 7):
                     items = snapshot.get("documents", [])
                     if sorted((d["name"], d["primary"]) for d in outcome["documents"]) != sorted((d.get("name", ""), d.get("primary", False)) for d in items):
                         raise ValueError("文档采集结果与交付清单不一致。")
@@ -3431,7 +3446,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             if outcome is not None:
                 self._apply_notification_recipient(connection, workflow_id, outcome.get("notificationRecipient"))
             if outcome is not None and outcome["outcome"] != "success" and not workflow["termination_json"]:
-                termination = {key: outcome[key] for key in ("outcome", "reason", "jiraComment")}
+                termination = {key: outcome[key] for key in ("outcome", "reason", "jiraComment", "reasonCategory") if key in outcome}
                 termination["nodeId"] = node_id
                 from workflow_outcomes import message
                 text = message(termination)

@@ -280,16 +280,19 @@ test('execution dialog separates trigger reason from current blocking and keeps 
   await h.run('loadJiraPool()');
   assert.equal(dialog.open,false);
 });
-test('项目明细在执行中后显示单组机器数，多个来源组逐行展示',()=>{
+test('分组明细保留空闲组，一行一个运行，待分配和执行中按组显示',()=>{
   const ctx=context();
-  ctx.project={project:'TEST',pending:2,running:1,lastCollectedAt:'now',
-    executorGroups:[{groupName:'<一组>',normal:3,debug:2}]};
-  const single=vm.runInContext('jiraProjectRowHtml(project)',ctx);
-  assert.match(single,/执行中 1<\/span>\s*<span>&lt;一组&gt; · 执行机 5 台（普通 3 · 调试 2）/);
-  ctx.project.executorGroups.push({groupName:'二组',normal:0,debug:0});
-  const multi=vm.runInContext('jiraProjectRowHtml(project)',ctx);
-  assert.match(multi,/<div class="jira-project-groups"><span>&lt;一组&gt; · 执行机 5 台（普通 3 · 调试 2）<\/span><span>二组 · 执行机 0 台（普通 0 · 调试 0）/);
-  assert.equal((multi.match(/待分配/g)||[]).length,1);
+  ctx.overview={pending:2,groups:[{groupName:'<一组>',pendingSops:[{sopName:'修复',count:2}],runs:[
+    {sopName:'运行一',issueKey:'TEST-1',executorRemark:'甲',monitorUrl:'/monitor?workflowId=one'},
+    {sopName:'运行二',issueKey:'TEST-2',executorRemark:'乙'}]},
+    {groupName:'空闲组',pendingSops:[],runs:[]}]};
+  const html=vm.runInContext('jiraGroupOverviewHtml(overview,true)',ctx);
+  assert.match(html,/rowspan="2">&lt;一组&gt;/);
+  assert.match(html,/修复（2 张）/);
+  assert.match(html,/<a href="[^"]+one"[^>]*>运行一<\/a><small>TEST-1<\/small><\/td>\s*<td>甲/);
+  assert.match(html,/运行二<small>TEST-2<\/small><\/td>\s*<td>乙/);
+  assert.match(html,/空闲组<\/th>\s*<td rowspan="1">—<\/td><td rowspan="1">0<\/td><td>—<\/td><td>—/);
+  assert.doesNotMatch(html,/最近采集/);
 });
 test('pool refresh preserves overview disclosure state and uses only submitted filters',async()=>{
   const h=poolFixture();
@@ -297,7 +300,7 @@ test('pool refresh preserves overview disclosure state and uses only submitted f
   h.elements['#poolProject']={value:'UNSUBMITTED'};
   h.run("poolFilters={project:'TEST',task:'任务',state:'pending'};jiraView='collections'");
   let request;
-  h.ctx.api=async url=>{request=url;return {...h.result,projects:[{project:'TEST',pending:2,running:1,lastCollectedAt:'now'}],schedules:[{name:'任务',nextAt:'later'}]}};
+  h.ctx.api=async url=>{request=url;return {...h.result,groupOverview:{pending:2,groups:[{groupName:'测试',pendingSops:[],runs:[]}]},schedules:[{name:'任务',nextAt:'later'}]}};
   await h.run('loadJiraPool()');
   const query=new URLSearchParams(request.split('?')[1]);
   assert.equal(query.get('project'),'TEST');
@@ -499,6 +502,7 @@ test('single-SOP group defaults to scoped data and preserves explicit all-SOP se
  await h.run('loadJiraPool()');
  assert.equal(urls.length,1);
  assert.match(urls[0],/autoSelectSop=true/);
+ assert.match(urls[0],/includeCollections=false/);
  assert.equal(h.elements['#poolSop'].value,'repair');
  assert.doesNotMatch(h.elements['#poolItems'].innerHTML,/SOP 流程 \/ 来源/);
  h.run("poolFilters.sopId=''");

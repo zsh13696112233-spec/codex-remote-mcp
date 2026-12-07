@@ -41,6 +41,23 @@ class OutcomeStoreTests(unittest.TestCase):
         self.store.sync_node_job("serial-demo", node, {
             "status": "completed", "finished_at": utc_now(), "businessResult": value or result()})
 
+    def test_new_versions_require_an_explicit_consistent_reason_category(self):
+        from workflow_outcomes import EXTERNAL_LIMIT, validate
+        value = result("success")
+        del value["document"]
+        value["documents"] = []
+        for version in (6, 7):
+            with self.assertRaises(ValueError):
+                validate(value, version)
+            for invalid in (EXTERNAL_LIMIT, "unknown", None):
+                with self.assertRaises(ValueError):
+                    validate({**value, "reasonCategory": invalid}, version)
+            validate({**value, "reasonCategory": "not_applicable"}, version)
+            self.assertIn(EXTERNAL_LIMIT, instruction("w", "n", False, version))
+        for version in (3, 4, 5):
+            validate(value, version)
+            self.assertNotIn(EXTERNAL_LIMIT, instruction("w", "n", False, version))
+
     def test_recipient_survives_restart_late_result_and_silent_step(self):
         self.start("automatic")
         self.sync(value=result("success"))
@@ -297,6 +314,21 @@ class OutcomeExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(job.status, "completed")
             self.assertEqual(job.business_result["outcome"], "blocked")
             self.assertEqual(job.response, result()["summary"])
+
+    async def test_categorized_output_from_non_jira_executor(self):
+        from workflow_outcomes import EXTERNAL_LIMIT, schema
+        value = result("blocked")
+        del value["document"]
+        value.update(documents=[], reasonCategory=EXTERNAL_LIMIT)
+        async with MockAppServer(structured_reply=json.dumps(value)) as server:
+            orchestrator = Orchestrator()
+            orchestrator.agent_provider = lambda: {"local": AgentConfig.from_dict("local", {"url": server.url, "cwd": str(Path.cwd())})}
+            for version in (6, 7):
+                job = await orchestrator.dispatch(agent_id="local", prompt="测试", timeout_sec=10,
+                    output_schema=schema(version), thread_id=None, cwd=None, write=False, model=None)
+                await asyncio.wait_for(job.completed.wait(), 5)
+                self.assertEqual(job.status, "completed")
+                self.assertEqual(job.business_result, value)
 
     async def test_success_without_notification_completes(self):
         value = result("success", "not_applicable")

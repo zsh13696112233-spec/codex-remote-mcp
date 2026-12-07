@@ -18,10 +18,16 @@ import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.node.ObjectNode;
 
 @SpringBootTest
@@ -38,6 +44,49 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
   @Autowired TaskScheduleStore schedules;
   @Autowired JdbcTemplate jdbc;
   @Autowired com.codexflow.configcenter.application.WorkflowRunService service;
+
+  @Autowired TransactionTemplate transaction;
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void dispatchWaitingForTaskLeavesRequestAvailableToEnqueue(boolean prepare) throws Exception {
+    String taskId = task().path("id").asText();
+    var request = requests.enqueue(taskId, "web", null);
+    String id = request.path("requestId").asText();
+    var binding = request.objectNode().put("issueKey", "TEST-1");
+    var dispatch =
+        transaction.execute(
+            tx -> {
+              jdbc.queryForObject(
+                  "SELECT id FROM codex_sop_task_definitions WHERE id=? FOR UPDATE",
+                  String.class,
+                  taskId);
+              var worker =
+                  CompletableFuture.runAsync(
+                      () -> {
+                        if (prepare) requests.prepare(id, taskId, binding);
+                        else requests.validate(id, taskId);
+                      });
+              // 等待另一个事务确实被本事务阻塞，再模拟定时入队锁定同一个请求。
+              Awaitility.await()
+                  .atMost(5, TimeUnit.SECONDS)
+                  .pollInSameThread()
+                  .until(
+                      () ->
+                          jdbc.queryForObject(
+                                  "SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS WHERE BLOCKER_ID=SESSION_ID()",
+                                  Integer.class)
+                              > 0);
+              assertThat(
+                      jdbc.queryForObject(
+                          "SELECT id FROM codex_jira_requests WHERE id=? FOR UPDATE NOWAIT",
+                          String.class,
+                          id))
+                  .isEqualTo(id);
+              return worker;
+            });
+    dispatch.get(5, TimeUnit.SECONDS);
+  }
 
   @Test
   void sopOptionsUseCurrentConfigurationWithoutCollectionOrRunHistory() {
@@ -75,20 +124,21 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
                 String.class,
                 taskId))
         .containsOnly("{}");
-    requests.validate(secondId);
+    requests.validate(secondId, taskId);
     // 已部署版本留下的内联快照仍可读取和校验。
     jdbc.update(
         "UPDATE codex_jira_requests SET spec_snapshot_id=NULL,spec_json=? WHERE id=?",
         second.path("spec").toString(),
         secondId);
-    requests.validate(secondId);
+    requests.validate(secondId, taskId);
     assertThat(requests.status(secondId).path("spec")).isEqualTo(first.path("spec"));
     requests.state(secondId, "empty", "没有待分配工单。");
     jdbc.update("UPDATE codex_sop_task_definitions SET name=? WHERE id=?", "变更后的任务", taskId);
     var third = requests.enqueue(taskId, "web", null);
     assertThat(third.path("spec")).isNotEqualTo(first.path("spec"));
     assertThat(requests.status(firstId).path("spec")).isEqualTo(first.path("spec"));
-    assertThatThrownBy(() -> requests.validate(secondId)).isInstanceOf(ConflictFailure.class);
+    assertThatThrownBy(() -> requests.validate(secondId, taskId))
+        .isInstanceOf(ConflictFailure.class);
   }
 
   @Test
@@ -467,7 +517,7 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
       var queuedRequest = service.runScheduled(taskId, second.token());
       assertThat(queuedRequest.path("requestId").asText()).isNotBlank();
       assertThat(runs.listRuns(taskId)).isEmpty();
-      requests.validate(queuedRequest.path("requestId").asText());
+      requests.validate(queuedRequest.path("requestId").asText(), taskId);
       jdbc.update(
           "UPDATE codex_task_schedules SET next_at=? WHERE id=?",
           Instant.now().minusSeconds(1),
@@ -501,6 +551,67 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
 
       assertThatThrownBy(() -> service.runScheduled(taskId, second.token()))
           .isInstanceOf(ConflictFailure.class);
+    } finally {
+      schedules.delete(id);
+    }
+  }
+
+  @Test
+  void windowReusesPendingBatchAfterCollectionAndExpiresEvenAfterReservation() {
+    var task = task();
+    String taskId = task.path("id").asText();
+    var now = ZonedDateTime.now(ZoneId.of("Asia/Shanghai"));
+    var format = java.time.format.DateTimeFormatter.ofPattern("HH:mm");
+    var rule =
+        new TaskScheduleRequest(
+            "时段",
+            task.path("sopId").asText(),
+            taskId,
+            "window",
+            null,
+            null,
+            true,
+            GROUP,
+            now.minusHours(1).format(format),
+            now.plusHours(1).format(format));
+    String id = (String) schedules.save(null, rule).get("id");
+    try {
+      var first =
+          schedules.claimDispatches(now.plusSeconds(1), Integer.MAX_VALUE).stream()
+              .filter(d -> d.taskId().equals(taskId))
+              .findFirst()
+              .orElseThrow();
+      String request =
+          requests.enqueue(taskId, "schedule", first.token()).path("requestId").asText();
+      requests.collectionReady(request);
+      requests.reservation(request);
+      var second =
+          schedules.claimDispatches(now.plusSeconds(32), Integer.MAX_VALUE).stream()
+              .filter(d -> d.taskId().equals(taskId))
+              .findFirst()
+              .orElseThrow();
+      assertThat(requests.enqueue(taskId, "schedule", second.token()).path("requestId").asText())
+          .isEqualTo(request);
+      requests.validate(request, taskId);
+      jdbc.update(
+          "UPDATE codex_jira_requests SET window_ends_at=? WHERE id=?",
+          Instant.now().minusSeconds(1),
+          request);
+      assertThatThrownBy(
+              () ->
+                  requests.prepare(
+                      request,
+                      taskId,
+                      tools.jackson.databind.node.JsonNodeFactory.instance.objectNode()))
+          .isInstanceOf(JiraRequestStore.WindowEnded.class);
+      assertThat(runs.listRuns(taskId)).isEmpty();
+      var third =
+          schedules.claimDispatches(now.plusSeconds(63), Integer.MAX_VALUE).stream()
+              .filter(d -> d.taskId().equals(taskId))
+              .findFirst()
+              .orElseThrow();
+      assertThat(requests.enqueue(taskId, "schedule", third.token()).path("requestId").asText())
+          .isNotEqualTo(request);
     } finally {
       schedules.delete(id);
     }
@@ -575,7 +686,8 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
       String snapshot =
           jdbc.queryForObject(
               "SELECT schedule_json FROM codex_jira_requests WHERE id=?", String.class, id);
-      requests.validate(id);
+      assertThat(snapshot).doesNotContain("window_");
+      requests.validate(id, taskId);
       String reservation = requests.reservation(id);
       var binding =
           tools.jackson.databind.node.JsonNodeFactory.instance
@@ -584,7 +696,7 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
               .put("issueKey", "TEST-1")
               .put("server", "http://jira.test")
               .put("accountId", "bot");
-      var prepared = requests.prepare(id, binding);
+      var prepared = requests.prepare(id, taskId, binding);
       assertThat(prepared.prepared().payload().path("jiraReservation").path("issueKey").asText())
           .isEqualTo("TEST-1");
       assertThat(
@@ -628,9 +740,9 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
             .put("title", "修复订单列表筛选异常")
             .put("server", "http://jira.test")
             .put("accountId", "bot");
-    var first = requests.prepare(id, binding);
+    var first = requests.prepare(id, taskId, binding);
     assertThat(first.prepared().payload().path("debugExecutorId").asText()).isEqualTo("debug-a");
-    assertThat(requests.prepare(id, binding).prepared().workflowId())
+    assertThat(requests.prepare(id, taskId, binding).prepared().workflowId())
         .isEqualTo(first.prepared().workflowId());
     assertThat(first.prepared().payload().path("jiraReservation")).isEqualTo(binding);
     var issue = requests.status(id).path("jiraIssue");
@@ -640,7 +752,7 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
     binding.put("title", "后续修改不影响本轮");
     assertThat(
             requests
-                .prepare(id, binding)
+                .prepare(id, taskId, binding)
                 .prepared()
                 .payload()
                 .path("jiraReservation")

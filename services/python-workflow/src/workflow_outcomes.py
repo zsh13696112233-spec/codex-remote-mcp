@@ -61,10 +61,26 @@ SCHEMA_V4 = copy.deepcopy(SCHEMA_V3)
 SCHEMA_V4["properties"]["documents"] = SEMI_DOCUMENTS_SCHEMA
 
 
+# 新协议分别继承全自动 v3 和半自动 v5 的文档格式。
+EXTERNAL_LIMIT = "external_condition_limited"
+
+
+def _categorized_schema(base: dict[str, Any]) -> dict[str, Any]:
+    result = copy.deepcopy(base)
+    result["required"].append("reasonCategory")
+    result["properties"]["reasonCategory"] = {"type": "string", "enum": ["not_applicable", EXTERNAL_LIMIT]}
+    return result
+
+
+SCHEMA_V6 = _categorized_schema(SCHEMA_V3)
+SCHEMA_V7 = _categorized_schema(SCHEMA_V4)
+SCHEMAS = {1: SCHEMA_V1, 2: SCHEMA, 3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V4, 6: SCHEMA_V6, 7: SCHEMA_V7}
+
+
 def schema(version: int, *, jira: bool = False, delivery_version: int = 1) -> dict[str, Any]:
-    if type(version) is not int or version not in (1, 2, 3, 4, 5):
+    if type(version) is not int or version not in SCHEMAS:
         raise ValueError("步骤结果协议版本无效。")
-    result = {1: SCHEMA_V1, 2: SCHEMA, 3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA_V4}[version]
+    result = SCHEMAS[version]
     if jira:
         result = copy.deepcopy(result)
         result["required"].append("jiraDelivery")
@@ -100,16 +116,20 @@ def validate(value: Any, version: int = VERSION, *, jira: bool = False, delivery
             raise ValueError("步骤业务结果文本无效或超过容量限制。")
     if not value["summary"].strip() or value["outcome"] not in ("success", "no_task", "blocked"):
         raise ValueError("步骤业务结果无效。")
+    if version in (6, 7):
+        category = value["reasonCategory"]
+        if category not in ("not_applicable", EXTERNAL_LIMIT) or (category == EXTERNAL_LIMIT and value["outcome"] != "blocked"):
+            raise ValueError("外部条件受限仅适用于必要步骤无法继续的结果。")
     if value["outcome"] != "success" and not value["reason"].strip():
         raise ValueError("提前结束必须提供原因。")
-    documents = value["documents"] if version in (3, 4, 5) else ([] if value["document"] is None else [value["document"]])
+    documents = value["documents"] if version in (3, 4, 5, 6, 7) else ([] if value["document"] is None else [value["document"]])
     if not isinstance(documents, list):
         raise ValueError("步骤文档清单格式无效。")
-    if version in (4, 5):
+    if version in (4, 5, 7):
         from workflow_documents import validate_descriptors
         validate_descriptors(documents)
     for document in documents:
-        if not isinstance(document, dict) or set(document) != ({"name", "path", "primary"} if version in (4, 5) else {"name", "path"}):
+        if not isinstance(document, dict) or set(document) != ({"name", "path", "primary"} if version in (4, 5, 7) else {"name", "path"}):
             raise ValueError("步骤文档字段无效。")
         for key, limit in (("name", 160), ("path", 4096)):
             if not isinstance(document[key], str) or not document[key].strip() or len(document[key]) > limit:
@@ -182,8 +202,8 @@ def instruction(workflow_id: str, node_id: str, capture_document: bool | None, v
            "明确要求结束时通知个人，用 set 和该人员实际显示名；引用实际接手人时，须确认转交已生效。"
            "明确取消个人通知用 clear。要求通知却无法确定唯一人员时用 unavailable 并在 reason 简述原因，"
            "不猜人或沿用旧人。仅 set 填 displayName，其余留空；无需说明时 reason 留空。"
-           "通知由平台统一投递，步骤不自行发送。" if version in (2, 3, 4, 5) else "")
-        + ("" if version in (3, 4, 5) else "document 沿用主文档要求。" if capture_document else "document 必须为 null，不采集主文档。")
+           "通知由平台统一投递，步骤不自行发送。" if version in (2, 3, 4, 5, 6, 7) else "")
+        + ("" if version in (3, 4, 5, 6, 7) else "document 沿用主文档要求。" if capture_document else "document 必须为 null，不采集主文档。")
     )
 
     if advance_mode == "automatic":
@@ -207,7 +227,7 @@ def instruction(workflow_id: str, node_id: str, capture_document: bool | None, v
         ) + result
         result = result.replace("或 blocked（必要条件不满足，无法完成步骤并继续）", "或 blocked（已按上述条件确认真实阻断，无法继续）")
 
-    if version == 3:
+    if version in (3, 6):
         result += (
             "documents 返回本步骤实际交付的全部文档，每项为 name（展示名称）和 path（实际工作目录内文件路径）。"
             "无文档返回空数组。只交付 UTF-8 .md/.txt，每份最大512 KiB；不返回正文，"
@@ -216,10 +236,10 @@ def instruction(workflow_id: str, node_id: str, capture_document: bool | None, v
             "职责明确要求的总结文档属于正式交付，应按职责要求生成、回读并列入 documents，不属于填充清单；"
             "未要求生成总结文件的步骤不额外生成。无论是否交付文件，summary 都须保留完整文字总结。"
         )
-    if version in (4, 5):
+    if version in (4, 5, 7):
         from workflow_documents import SEMI_INSTRUCTION
         result += SEMI_INSTRUCTION if capture_document else "documents 必须为空数组，本步骤不采集文档。"
-    if version == 5 and capture_document:
+    if version in (5, 7) and capture_document:
         result += "职责要求的独立总结属于交付文档，应生成、回读并列入 documents；没有交付文档返回空数组，不额外生成文件。"
     if defer_blocked:
         result += (
@@ -237,11 +257,21 @@ def instruction(workflow_id: str, node_id: str, capture_document: bool | None, v
             "先查已有评论，存在该标记则复用；提交结果不明先回查，无法确认时不要盲目重发。"
             "提供标记不构成新增评论的要求或授权。"
         )
+    if version in (6, 7):
+        result += (
+            "每次正式结果必须填写 reasonCategory。仅在 outcome 为 blocked，且已核实当前步骤的必要外部条件"
+            "未满足、本轮授权及资源内无法补齐、没有等效替代方式时，填写 external_condition_limited。"
+            "用普通中文在 reason 写清缺少的必要条件、现场证据和具体恢复条件，结论称为外部条件受限。"
+            "例如指定账号等级不足，须核实门槛与本次验证目标有关、且没有获准使用的达标账号。"
+            "仅超时、未复现、平台或工具链故障、已确认的产品缺陷均不能据此归类。其余一律填写 not_applicable。"
+        )
     return result
 
 
 def message(termination: dict[str, Any]) -> str:
     title = "因阻断结束" if termination["outcome"] == "blocked" else "无待处理任务，已结束"
+    if termination.get("reasonCategory") == EXTERNAL_LIMIT:
+        title = "外部条件受限"
     jira = termination["jiraComment"]
     labels = {"succeeded": "已备注", "failed": "备注失败", "unknown": "备注结果未确认", "not_applicable": "未备注"}
     return f"{title}。\n原因：{termination['reason']}\nJira：{labels[jira['status']]}。{jira['detail']}"

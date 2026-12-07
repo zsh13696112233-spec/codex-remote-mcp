@@ -72,6 +72,21 @@ test('transient failures keep automatic retry and recover without erasing loaded
   assert.equal(timers.size, 1);
 });
 
+test('步骤 IP 随进行中步骤显示，步骤结束后移除', () => {
+  const {elements, run} = app();
+  run("placeRow = (parent, row, index) => parent.children[index] = row; state.snapshot = {status:'running'}");
+  const step = {id:'a', status:'running', agentId:'worker', executorIp:'2001:db8::4', resultRevision:1};
+  const labels = () => {
+    const details = elements.get('#steps').children[0].children[1].children[1];
+    return details.children.map(item => item.children.map(el => el.textContent).join(' ')).join('|');
+  };
+  run(`renderSteps([${JSON.stringify(step)}])`);
+  assert.match(labels(), /执行机 worker\|执行机 IP 2001:db8::4/);
+  step.status='completed';
+  run(`renderSteps([${JSON.stringify(step)}])`);
+  assert.doesNotMatch(labels(), /执行机 IP|2001:db8/);
+});
+
 test('Codex failure is visible for supervisor and step failures without overriding business reasons', () => {
   const {elements, run} = app();
   run('renderDuration = renderSteps = renderAdvanceCountdown = renderComposer = () => {};');

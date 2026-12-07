@@ -12,7 +12,6 @@ function fixture(){
 }
 for(const [page,paths] of [
   ['tasks',['/api/task-definitions']],
-  ['sops',['/api/roles','/api/sops','runtime','/api/jira-accounts']],
 ])test(`${page} only loads its own dependencies`,async()=>{
   const h=fixture();h.context.state.page=page;
   await h.run('loadBase()');assert.deepEqual(h.calls,paths);

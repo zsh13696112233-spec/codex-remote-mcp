@@ -239,9 +239,13 @@ MCP 逐机任务持久化 `diagnostics` 检测摘要，由安装汇总和批次�
 
 ## 交付文档展示
 
-新建半自动运行使用版本 5，每一步（包括末步、单步骤）采集实际交付文档，无可配置开关；版本 4 仍仅首步且有下一步时采集多份文档。以下单文档规则适用于更早历史版本。结构化结果返回总结及可为空的 `document: {name, path}`；历史版本半自动单步骤及后续步骤不采集；新版全自动另按版本 3 清单采集。中央 SQLite 保存正文，远程通过带认证与租约的步骤状态接口提交单个 `document`，不读取 SQLite。讨论明确修改才同步，缺失或失败保留旧正文并提示，允许继续；改名和重试沿用稳定链接。历史开关字段保留兼容但不起作用。容量、只读接口及部署见[文档展示说明](../../docs/SOP_DOCUMENT_DISPLAY.zh-CN.md)。
+配置中心新建半自动运行使用版本 7，沿用版本 5 的文档规则，每一步（包括末步、单步骤）采集实际交付文档，无可配置开关；版本 4 仍仅首步且有下一步时采集多份文档。以下单文档规则适用于更早历史版本。结构化结果返回总结及可为空的 `document: {name, path}`；历史版本半自动单步骤及后续步骤不采集；全自动版本 3/6 按文档清单采集。中央 SQLite 保存正文，远程通过带认证与租约的步骤状态接口提交单个 `document`，不读取 SQLite。讨论明确修改才同步，缺失或失败保留旧正文并提示，允许继续；改名和重试沿用稳定链接。历史开关字段保留兼容但不起作用。容量、只读接口及部署见[文档展示说明](../../docs/SOP_DOCUMENT_DISPLAY.zh-CN.md)。
 
 ## 业务阻断与无任务提前结束
+
+配置中心新建的全自动运行冻结结果协议 6，半自动运行冻结协议 7。每个正式步骤都须上报 `reasonCategory`。仅当 `outcome=blocked` 且已核实当前步骤的必要外部条件未满足、本轮授权和资源内无法补齐、没有等效替代方式时，填 `external_condition_limited`（外部条件受限）。`reason` 写明必要条件、现场证据与恢复条件。单纯超时、未复现、平台故障或已确认的产品缺陷均不足以使用此分类。其他结果填 `not_applicable`。缺失字段、未知类别或与结果矛盾按格式错误处理。版本 1–5 保持原协议，历史不回填，也不从自由文本推断类别。
+
+全自动沿用提前停止、停止核实和租约释放流程，终态展示“外部条件受限”。半自动版本 7 使用人工确认策略 2，直接提交省略等待策略时同样采用人工确认。半自动通过 `pendingAdvance.reasonCategory` 展示受限等待；重新执行后按本次结果流转，人工终止按取消处理。等待不产生最终统计。部署先更新网关、本机编排和使用中的远程 Sidecar，再更新监控中心和生成新版快照的配置中心。
 
 全自动正式步骤先自行处理可解决的问题，再判断是否真实阻断。工具报错、测试条件未准备、验证或证据未完成不单独构成阻断；执行者须在原授权内实际修正、核验或采用可行替代方式，解决后继续当前步骤，先完成不受影响的独立必要工作。真实阻断须说明实际证据、处理结果、替代方式不可用的依据及最小外部恢复条件；保留 SOP 硬性停止条件、权限与验收标准，不无限重试或重复结果不明的写入。是否执行 Jira 评论、状态或处理角色变更、负责人转交及其顺序，由步骤职责决定；平台不指定接收人或兜底对象。正式返回阻断后本轮仍结束，不自动恢复或重跑。
 
@@ -257,11 +261,11 @@ MCP 逐机任务持久化 `diagnostics` 检测摘要，由安装汇总和批次�
 
 平台统一追加的协议提示明确：阻断但未锁定唯一工单、无权限或开发人读取失败时，开发人状态使用 `unavailable`，评论状态独立填写，不需要修改 SOP 角色职责。模型结果解析仅兼容一种版本 2 误填：`blocked` 搭配开发人 `not_applicable`，人员账号类型、账号、显示名全部为空且说明为字符串（允许为空）时，规范为 `unavailable` 后再完整校验。原始回答仍保留在执行事件中，成功规范化记录无业务正文的诊断日志；不改变阻断决定、不自动重发业务操作。其余非法结果仍失败，执行诊断通过 `error_kind=invalid_business_result`、`error_stage=result/validate` 和 `error_details.validation_error` 保留校验原因，普通页面仍使用稳定中文错误。版本 1 及旧运行语义不变；中央状态写入仍校验字段、类型、容量与账号状态一致性。
 
-既有网关调用未显式指定版本时仍默认冻结 `resultProtocolVersion=2`，正式步骤使用统一结构化结果：`summary`、`outcome`、`reason`、`jiraComment`、`document`、`notificationRecipient`。提交可显式指定版本 1 用于原快照兼容，已有版本 1 运行保持原五字段协议。`outcome` 只允许 `success/no_task/blocked`，新协议缺失或非法结果按执行失败处理；旧运行没有版本字段，保留旧协议，不扫描旧回复中的关键词。单主文档仍仅在半自动首步且有下一步时采集。配置中心新全自动运行显式冻结版本 3，以 `documents: [{name, path}]` 替代 `document`，每步采集全部交付文档；汇总元数据位于工作流顶层 `documents`，其余结果及 Jira 语义不变。旧快照不升级，详见[文档展示说明](../../docs/SOP_DOCUMENT_DISPLAY.zh-CN.md)。
+既有网关调用未显式指定版本时仍默认冻结 `resultProtocolVersion=2`，正式步骤使用统一结构化结果：`summary`、`outcome`、`reason`、`jiraComment`、`document`、`notificationRecipient`。提交可显式指定版本 1 用于原快照兼容，已有版本 1 运行保持原五字段协议。`outcome` 只允许 `success/no_task/blocked`，新协议缺失或非法结果按执行失败处理；旧运行没有版本字段，保留旧协议，不扫描旧回复中的关键词。单主文档仍仅在半自动首步且有下一步时采集。配置中心新全自动运行显式冻结版本 6，沿用版本 3 的文档规则，以 `documents: [{name, path}]` 替代 `document`，每步采集全部交付文档；汇总元数据位于工作流顶层 `documents`，其余结果及 Jira 语义不变。旧快照不升级，详见[文档展示说明](../../docs/SOP_DOCUMENT_DISPLAY.zh-CN.md)。
 
 `jiraComment` 仍记录停止评论结果，包含 `status`（`succeeded/failed/unknown/not_applicable`）、`issueKey`、`reference` 和 `detail`；字段本身不要求新增评论，普通业务评论仍按职责汇报。平台为非等待的正式步骤提供稳定 `SOP-STOP-` 去重标记，但不由标记授权评论；职责要求停止评论时先查已有标记、结果不明先核查，不盲目重发。该模型侧约定不提供严格一次性写入保证。权限、固定工单、回查及避免并发覆盖的约束继续保留；没有唯一编号或授权工具时不得猜测、换单或扩大权限。平台按 `outcome` 处理结束，不强制评论或转交成功才能结束。未启用统一领取的历史运行不新增 Jira 凭据或连接；统一领取的账号传递见下文。
 
-正式结束决定形成后，中央事务保存 `termination`（`outcome/reason/nodeId/jiraComment`），立即关闭等待并拒绝后续派发。阻断步骤标记失败，无任务步骤标记完成，其余未启动步骤标记跳过、显示“未执行”。收尾期间保持运行占用，网关等待主监督退出及已派发步骤结束后写入终态并释放租约。阻断映射 `failed`，无任务映射 `completed`；结果文字分别为“因阻断结束”和“无待处理任务，已结束”。重复与迟到结果不能覆盖决定，旧继续按钮无效。重启保留已持久化的提前结束决定，不恢复旧执行会话。
+正式结束决定形成后，中央事务保存 `termination`（`outcome/reason/nodeId/jiraComment`，新版正式步骤同时保存 `reasonCategory`），立即关闭等待并拒绝后续派发。阻断步骤标记失败，无任务步骤标记完成，其余未启动步骤标记跳过、显示“未执行”。收尾期间保持运行占用，网关等待主监督退出及已派发步骤结束后写入终态并释放租约。阻断映射 `failed`，无任务映射 `completed`；结果文字按原因显示“因阻断结束”“外部条件受限”或“无待处理任务，已结束”。重复与迟到结果不能覆盖决定，旧继续按钮无效。重启保留已持久化的提前结束决定，不恢复旧执行会话。
 
 `GET /workflows/{workflowId}` 新增可空 `termination`；`POST /workflow-statuses` 保留原 `statuses` 字符串映射，新增同编号的 `terminations` 映射；终态事件附加 `termination`。内部步骤快照增加 `businessResult`，本机和远程使用相同校验，远程继续校验机器认证与租约。旧客户端可继续识别原终态，但须升级展示才能区分业务结束原因。
 
@@ -375,7 +379,7 @@ Codex 返回执行失败、连接/握手失败、调用超时或无法确认结�
 
 `GET /jira-pool` 在查询时按“Jira 服务＋工单编号”合并，每张工单只返回一行；查询本身不改写候选、派发资格及运行历史。当前占用（包括已结束但停止待核实的运行）优先展示，随后是有效预约、有效待办和最近的非重复记录；旧流程领取、原工单重试也通过中央领取关系关联到当前运行。再次有效采集形成待办后，显示新的排队状态，不沿用上一轮开始时间；只有重复采集时保留原执行结果，不把“未再次派发”当成处理完成。
 
-工单行的 `id` 和分页 `before` 使用该工单首次入池记录编号，按编号倒序；再次采集或返工不会改变翻页位置。`collected_at` 为最近采集完成时间，`queued_at` 为仍有效待办／预约的最早采集时间，避免重复查询重置等待时长。`sources` 按任务及分组去重，提供 `taskId/groupId/name`；工单池的 `project` 精确匹配项目代号、完整工单编号（均忽略英文大小写）或数字后缀。`task` 按字面子串匹配最新工单标题或来源任务名。来源任务名与分组匹配同一来源，状态按合并后的当前状态筛选，再分页。项目汇总应用相同筛选、不受当前页影响。每个项目的 `executorGroups` 按匹配的来源分组返回 `groupId/groupName/normal/debug`，数量取自该组未删除的登记执行机。多来源工单在项目内仍只计一次。当前状态在全局工单范围判定，因此其他分组来源占用同一工单时也能展示实际运行。`stop_pending`、`outcome`、`waitingFor` 分别提供停止待核实、结束结果与人工等待类型。 `reason` 提供当前关联运行的结束原因，经公开文本过滤后返回；没有关联运行或未记录原因时为空字符串，不依赖返工记录。最近 50 次自动采集及派发批次按分组展示。查询本身不清理历史数据；独立周期采集的存储升级见下文。
+工单行的 `id` 和分页 `before` 使用该工单首次入池记录编号，按编号倒序；再次采集或返工不会改变翻页位置。`collected_at` 为最近采集完成时间，`queued_at` 为仍有效待办／预约的最早采集时间，避免重复查询重置等待时长。`sources` 按任务及分组去重，提供 `taskId/groupId/name`；工单池的 `project` 精确匹配项目代号、完整工单编号（均忽略英文大小写）或数字后缀。`task` 按字面子串匹配最新工单标题或来源任务名。来源任务名与分组匹配同一来源，状态按合并后的当前状态筛选，再分页。项目汇总应用相同筛选、不受当前页影响。`groupOverview` 提供按组分页展示所需的完整分组汇总。每个组的 `pendingSops` 统计匹配的有效待分配来源，同一 Jira 服务及编号在同组同 SOP 下只计一次；顶层 `groupOverview.pending` 对跨组、跨 SOP 候选再次去重。`runs` 按实际分配组列出执行中的工单、本轮冻结的 SOP 和执行机。原项目汇总继续提供给已有调用方。每个项目的 `executorGroups` 按匹配的来源分组返回 `groupId/groupName/normal/debug`，数量取自该组未删除的登记执行机。多来源工单在项目内仍只计一次。当前状态在全局工单范围判定，因此其他分组来源占用同一工单时也能展示实际运行。`stop_pending`、`outcome`、`waitingFor` 分别提供停止待核实、结束结果与人工等待类型。 `reason` 提供当前关联运行的结束原因，经公开文本过滤后返回；没有关联运行或未记录原因时为空字符串，不依赖返工记录。最近 50 次自动采集及派发批次按分组展示。查询本身不清理历史数据；独立周期采集的存储升级见下文。
 
 中央网关通过 Jira HTTP API v2 采集，不占用监督机或执行机。每批通过 `/myself` 核对身份，通过 `/field` 定位唯一名为“开发人”的字段；每页 `/search` 同时返回标题、经办人和开发人。字段不可用时人员显示“未获取”，不阻止派发。分页时排除本轮已查编号，每个领取条件最多 1000 项。任一页失败时保留上次完整结果。HTTP 请求超时 20 秒、单响应上限 4 MiB，不跟随重定向、不记录认证头或原始错误正文。
 
@@ -453,13 +457,13 @@ SQLite 自动增量增加可空 `jira_pool_items.people_json`。可选 `people` 
 
 ### Jira 提交分类与编号
 
-运行结果接口提供独立的 `executionResult.flowStatus`（`passed/blocked/cancelled/no_task`，未结束为空）和 `submissionStatus`（`full/limited/none/unknown`）。正常完成流程计通过，业务验收不合格但必要交接已完成也计通过；失败及系统中断计阻断，人工取消和无任务单列。提交记录不完整时保持未确认，不能倒推无提交。分发中心以流程结果为主标签，已提交后再阻断仍保留凭证。
+运行结果接口提供独立的 `executionResult.flowStatus`（`passed/blocked/external_condition_limited/cancelled/no_task`，未结束为空）和 `submissionStatus`（`full/limited/none/unknown`）。正常完成流程计通过，业务验收不合格但必要交接已完成也计通过；外部条件受限单列，其他失败及系统中断计阻断，人工取消和无任务单列。提交记录不完整时保持未确认，不能倒推无提交。分发中心以流程结果为主标签，已提交后再阻断仍保留凭证。
 
 以下交付协议和人工核对说明针对旧 `executionResult.status` 兼容字段，不覆盖新的流程大类。普通 `completed` 和审核返工回执不会否定流程完成事实。平台提示词不强制通用 SOP 使用 Bug 审核标题或 SVN 汇报格式，职责和必要交付仍以冻结的 SOP 为准。
 
 新 Jira 运行冻结 `jiraDeliveryVersion=3`，原步骤结果协议和流程控制不变；历史交付协议 1/2 保持原规则，按原快照重试不升级。步骤交付回执增加 `submissionType`（`full` / `limited` / `null`）及 `commits: [{repository, revision}]`。已提交必须有实际回查的本轮编号，仓库使用业务名称；更新版本、历史提交、文档链接不算本轮提交。未提交时类型为空、清单为空，受限原因写入原交付说明。
 
-中央按正式结果保存各次回执，SQLite 增量增加可空字段，旧记录不回填。现有工单池、执行记录、运行历史及详情返回 `executionResult: {status, commits, recorded}`；最终分类为 `fully_submitted`（完整提交）、`limited_submitted`（受限提交）、`completed_no_submission`（正常结束，无提交）、`rework_required`（审核不通过，待返工）、`blocked`（阻断结束）、`abnormal`（异常），未结束或特殊状态为 null。正常结束且全部提交验证通过为完整提交，存在受限提交为受限提交；阻断须无提交，凭证矛盾或结果不明归异常并保留已确认凭证。人工取消和无任务独立展示。
+中央按正式结果保存各次回执，SQLite 增量增加可空字段，旧记录不回填。现有工单池、执行记录、运行历史及详情返回 `executionResult: {status, commits, recorded}`；最终分类为 `fully_submitted`（完整提交）、`limited_submitted`（受限提交）、`completed_no_submission`（正常结束，无提交）、`rework_required`（审核不通过，待返工）、`blocked`（阻断结束）、`external_condition_limited`（外部条件受限）、`abnormal`（异常），未结束或特殊状态为 null。正常结束且全部提交验证通过为完整提交，存在受限提交为受限提交；阻断须无提交，凭证矛盾或结果不明归异常并保留已确认凭证。人工取消和无任务独立展示。
 
 分发中心直接展示分类和各仓库提交编号，结果统计规则见下文。当前行只显示本轮结果，旧轮次保留在执行记录；历史保留原状态与凭证，未核对的类型未记录。新协议仅由最新配置生成，原快照重试不升级。先同步升级中央网关及实际 MCP／Sidecar，再升级配置中心；无需 MySQL 迁移或修改 Jira 字段。
 
@@ -483,7 +487,7 @@ SQLite 自动增量增加可空 `jira_pool_items.people_json`。可选 `people` 
 
 结果统计支持分组、项目和 SOP 筛选。全部视图按 Jira 服务和编号去重，采用最后一轮已结束的实际业务执行；选定 SOP 后仅采用该流程最后一轮结果。新一轮执行中保留上轮结果并标注重新处理，未执行单列。开发人使用该轮冻结人员记录，不用当前人员追溯改写；统计页每 10 秒更新，失败保留已有结果。
 
-只读接口为配置中心 `GET /api/jira-statistics` 和 `/api/jira-statistics/items`，代理中央网关同名接口。共同筛选 `groupId/project/sopId`；明细另支持 `category/developer/before`，历史游标模式默认每页 50 条。页码模式增加 `page/pageSize`（从 1 开始，每页 1–100 条），返回 `total/page/pageSize`，不可与 `before` 同传；页码越界收敛到最后一页，空结果为第 1 页。`/jira-pool`、`/jira-runs` 同样支持页码模式；工单池另用 `collectionPage/collectionPageSize` 独立查询采集历史，返回 `collectionPagination`，不再受最近 50 条限制。总数与当页数据在同一只读事务中读取；保留旧 `before/nextCursor` 契约。汇总返回 `summary/groups/developers/generatedAt`，`passed` 按流程正常完成统计，`blocked` 包含业务遇阻和系统异常。人工取消、无任务和待处理等计入 `other`。`rateDenominator=passed+blocked`，流程通过率为 `passed/rateDenominator`，零分母显示“—”；提交细分占比仍以全部工单为分母。
+只读接口为配置中心 `GET /api/jira-statistics` 和 `/api/jira-statistics/items`，代理中央网关同名接口。共同筛选 `groupId/project/sopId`；明细另支持 `category/developer/before`，历史游标模式默认每页 50 条。页码模式增加 `page/pageSize`（从 1 开始，每页 1–100 条），返回 `total/page/pageSize`，不可与 `before` 同传；页码越界收敛到最后一页，空结果为第 1 页。`/jira-pool`、`/jira-runs` 同样支持页码模式；工单池另用 `collectionPage/collectionPageSize` 独立查询采集历史，返回 `collectionPagination`，不再受最近 50 条限制。只需工单列表和汇总时可传 `includeCollections=false` 跳过采集历史查询，此时 `collections` 为空数组、`collectionPagination` 为空对象；省略时保留原行为。总数与当页数据在同一只读事务中读取；保留旧 `before/nextCursor` 契约。汇总返回 `summary/groups/developers/generatedAt`，`passed` 按流程正常完成统计，`blocked` 包含业务遇阻和系统异常。人工取消、无任务和待处理等计入 `other`。`rateDenominator=passed+blocked`，流程通过率为 `passed/rateDenominator`，零分母显示“—”；提交细分占比仍以全部工单为分母。
 
 统计汇总和明细接口均可传 `bySop=true`。汇总返回 `sopResults`，每行包含 `sopId/sopName/total/passed/blocked`。按运行记录中的 Jira 服务、工单编号和冻结 SOP 去重，分组筛选取运行的执行分组。每个组合取最近一次已结束且实际执行过业务步骤的运行。修复通过、验收阻断分别计入对应流程；同一流程重跑结束后替换上次结果。取消等其他终态计入已结束数，通过率分母为通过数加阻断数。缺少 SOP 归属的历史运行独立汇总；该模式下查询明细须传行对应的 `sopId`，空值表示历史未记录。默认工程和开发人统计沿用按工单去重的口径。发布时更新 8080 网关及 8091 配置中心，无需数据库迁移。
 
