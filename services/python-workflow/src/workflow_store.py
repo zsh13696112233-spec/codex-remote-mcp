@@ -1177,10 +1177,6 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             raise ValueError("Sidecar 身份和实例 ID 不能为空。")
         if lease_timeout_sec < 5:
             raise ValueError("租约超时时间不能小于 5 秒。")
-        timestamp = utc_now()
-        expires_at = (
-            datetime.now(UTC) + timedelta(seconds=lease_timeout_sec)
-        ).isoformat()
         failed_workflow_id: str | None = None
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1206,6 +1202,10 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                     ).fetchone()
                     if known_instance is not None:
                         raise RuntimeError("旧 Sidecar 实例已经失效，不能重新登记。")
+            # 取得写锁后按同一时刻续租，避免并发心跳将过期时间写回旧值。
+            now = datetime.now(UTC)
+            timestamp = now.isoformat()
+            expires_at = (now + timedelta(seconds=lease_timeout_sec)).isoformat()
             if current is not None and str(current["instance_id"]) != instance_id:
                 connection.execute(
                     "INSERT OR IGNORE INTO supervisor_sidecar_instances ("

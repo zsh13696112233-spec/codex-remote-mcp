@@ -31,7 +31,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from workflow_event_batcher import AsyncEventBatcher
 from workflow_waits import execution_wait_view
 from workflow_store import MAX_SUPERVISOR_TIMEOUT_SEC, WorkflowStore
-from workflow_runtime_client import InternalApiClient
+from workflow_runtime_client import InternalApiClient, WorkflowLeaseUnavailable
 
 DEFAULT_WORKFLOW_DB_PATH = Path(__file__).with_name("workflows.db")
 WORKFLOW_DB_PATH = Path(
@@ -1805,7 +1805,11 @@ def _sync_workflow_job(workflow_id: str, node_id: str, job: Job) -> dict[str, An
 async def _monitor_workflow_node(workflow_id: str, node_id: str, job: Job) -> None:
     await job.completed.wait()
     await flush_workflow_events()
-    _sync_workflow_job(workflow_id, node_id, job)
+    try:
+        _sync_workflow_job(workflow_id, node_id, job)
+    except WorkflowLeaseUnavailable:
+        LOGGER.info("工作流租约已失效，结束该步骤的后台状态同步。workflow_id=%s node_id=%s",
+                    workflow_id, node_id)
 
 
 def _track_workflow_node(workflow_id: str, node_id: str, job: Job) -> None:

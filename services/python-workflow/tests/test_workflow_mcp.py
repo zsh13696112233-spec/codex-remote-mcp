@@ -7,12 +7,30 @@ from unittest.mock import patch, Mock, AsyncMock
 
 import codex_orchestrator_mcp as service
 from tests.mock_app_server import MockAppServer
+from workflow_runtime_client import WorkflowLeaseUnavailable
 from workflow_store import WorkflowStore
 
 
 from tests.registry_fixtures import (fixture_orchestrator, fixture_gateway, fixture_app, FixtureWorkflowStore)
 
 class WorkflowMcpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_completed_node_monitor_stops_on_confirmed_lease_loss(self):
+        job = Mock(completed=asyncio.Event())
+        job.completed.set()
+        with patch.object(service, "flush_workflow_events", new_callable=AsyncMock), patch.object(
+            service, "_sync_workflow_job", side_effect=WorkflowLeaseUnavailable("租约已失效")
+        ) as sync:
+            await service._monitor_workflow_node("workflow", "node", job)
+            sync.assert_called_once_with("workflow", "node", job)
+
+    async def test_completed_node_monitor_propagates_sync_timeout(self):
+        job = Mock(completed=asyncio.Event())
+        job.completed.set()
+        with patch.object(service, "flush_workflow_events", new_callable=AsyncMock), patch.object(
+            service, "_sync_workflow_job", side_effect=TimeoutError
+        ), self.assertRaises(TimeoutError):
+            await service._monitor_workflow_node("workflow", "node", job)
+
     async def test_dispatch_finished_during_start_cancels_unattached_job(self):
         from tests.test_workflow_store import serial_workflow
         with tempfile.TemporaryDirectory() as directory:

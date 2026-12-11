@@ -3,8 +3,11 @@ import json
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 from codex_orchestrator_mcp import AgentConfig, Orchestrator
@@ -117,6 +120,33 @@ class SidecarStoreTests(unittest.TestCase):
             "supervisor-a", "instance-a", self.started_a, lease_timeout_sec=20
         )
         return str(heartbeat["lease"]["leaseToken"])
+
+    def test_heartbeat_renews_for_full_period_after_waiting_for_writer(self):
+        self._online_and_claim("heartbeat-demo")
+        connect = self.store._connect
+        attempting_write = Event()
+
+        @contextmanager
+        def traced_connection():
+            with connect() as db:
+                db.set_trace_callback(
+                    lambda sql: attempting_write.set() if sql == "BEGIN IMMEDIATE" else None
+                )
+                yield db
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with connect() as writer, patch.object(self.store, "_connect", traced_connection):
+                writer.execute("BEGIN IMMEDIATE")
+                pending = pool.submit(self.store.record_sidecar_heartbeat, "supervisor-a",
+                                      "instance-a", self.started_a, lease_timeout_sec=20)
+                self.assertTrue(attempting_write.wait(5))
+                before_release = datetime.now(UTC)
+            heartbeat = pending.result(timeout=5)
+
+        renewed = datetime.fromisoformat(heartbeat["heartbeatAt"])
+        expires = datetime.fromisoformat(heartbeat["lease"]["expiresAt"])
+        self.assertGreaterEqual(renewed, before_release)
+        self.assertEqual(expires - renewed, timedelta(seconds=20))
 
     def test_remote_dispatch_preserves_frozen_effort(self):
         lease = self._online_and_claim("effort-demo", "high")

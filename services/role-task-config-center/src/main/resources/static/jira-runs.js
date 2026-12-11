@@ -131,7 +131,7 @@ function jiraCenterHtml() {
       </form>
       <section class="jira-pool-summary" aria-label="当前筛选工单摘要">
         <span class="jira-summary-label">当前筛选</span>
-        <div id="poolProjects" class="jira-metrics"><div><span>分组</span><strong>—</strong></div><div><span>待分配工单</span><strong>—</strong></div><div><span>执行中</span><strong>—</strong></div></div>
+        <div id="poolProjects" class="jira-metrics"><div><span>活跃分组</span><strong>—</strong></div><div><span>待分配工单</span><strong>—</strong></div><div><span>执行中</span><strong>—</strong></div></div>
       </section>
       <div id="poolItems" class="jira-table-scroll"><div class="empty">正在加载工单…</div></div>
       <div id="poolPager" class="jira-pagination"></div>
@@ -448,12 +448,12 @@ function jiraPoolRowHtml(row, scoped = false) {
 }
 function jiraGroupRowsHtml(group) {
   const pending = group.pendingSops.map(sop =>
-    `<div>${esc(sop.sopName || 'SOP 未记录')}（${Number(sop.count)} 张）</div>`
+    `<div class="jira-group-pending">${esc(sop.sopName || 'SOP 未记录')} <span class="jira-status waiting">${Number(sop.count)} 张</span></div>`
   ).join('') || '—';
   const count = group.runs.length;
   const span = Math.max(count, 1);
   const shared = `<th scope="rowgroup" rowspan="${span}">${esc(group.groupName || '分组未记录')}</th>
-    <td rowspan="${span}">${pending}</td><td rowspan="${span}">${count}</td>`;
+    <td rowspan="${span}">${pending}</td><td rowspan="${span}">${count ? `<span class="jira-status running">${count}</span>` : '0'}</td>`;
   const rows = group.runs.map((run, index) => {
     const sop = esc(run.sopName || 'SOP 未记录');
     const link = run.monitorUrl ? `<a href="${esc(run.monitorUrl)}" target="_blank" rel="noopener">${sop}</a>` : sop;
@@ -464,15 +464,16 @@ function jiraGroupRowsHtml(group) {
 }
 function jiraGroupOverviewHtml(overview, open) {
   if (!overview) return '<span class="jira-summary-label">分组汇总暂不可用</span>';
-  const groups = overview.groups;
+  const groups = overview.groups.filter(group => group.pendingSops.length || group.runs.length);
+  const pageGroups = jiraPageSlice('projects', groups);
   const running = groups.reduce((total, group) => total + group.runs.length, 0);
-  return `<div><span>分组</span><strong>${groups.length}</strong></div>
+  return `<div><span>活跃分组</span><strong>${groups.length}</strong></div>
     <div><span>待分配工单</span><strong>${Number(overview.pending)}</strong></div>
     <div><span>执行中</span><strong>${running}</strong></div>
     ${groups.length ? `<details class="jira-project-list"${open ? ' open' : ''}><summary>分组明细</summary>
       <div class="jira-table-scroll"><table class="jira-group-overview"><thead><tr>
       <th>所在组</th><th>待分配 SOP（工单数）</th><th>执行中</th><th>当前执行的 SOP</th><th>执行机</th>
-      </tr></thead>${jiraPageSlice('projects', groups).map(jiraGroupRowsHtml).join('')}</table></div>
+      </tr></thead>${pageGroups.map(jiraGroupRowsHtml).join('')}</table></div>
       <div id="projectPager" class="jira-pagination"></div></details>` : ''}`;
 }
 async function loadJiraPool(before=undefined,{background=false}={}) {

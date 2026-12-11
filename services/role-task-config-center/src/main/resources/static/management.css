@@ -243,12 +243,18 @@ body:has(#machineDetails[open]) { overflow:hidden; }
 .jira-metrics>div>strong { display:inline; margin-left:10px; color:#465568; font-size:18px; font-weight:650; font-variant-numeric:tabular-nums; }
 .jira-metrics>div:nth-child(2)>strong { color:var(--p); }
 .jira-project-list { grid-column:1/-1; min-width:0; }
-.jira-project-list summary { cursor:pointer; font-size:12px; color:#778093; }
-.jira-group-overview { width:100%; min-width:520px; margin-top:8px; border-collapse:collapse; background:white; color:#465568; font-size:13px; }
-.jira-group-overview th,.jira-group-overview td { padding:8px 12px; border-bottom:1px solid #eeeff5; text-align:left; overflow-wrap:anywhere; }
+.jira-project-list summary { width:fit-content; cursor:pointer; font-size:13px; font-weight:600; color:#465568; }
+.jira-project-list .jira-table-scroll { margin-top:8px; }
+.jira-group-overview { width:100%; min-width:540px; border-collapse:collapse; background:white; color:#465568; font-size:13px; line-height:1.5; }
+.jira-group-overview th,.jira-group-overview td { padding:9px 12px; text-align:left; overflow-wrap:anywhere; }
+.jira-group-overview tbody { border-top:1px solid #e8e9f0; }
+.jira-group-overview tr + tr td { border-top:1px solid #f1f3f8; }
 .jira-group-overview th { font-weight:600; }
-.jira-group-overview thead { background:#f1f3f8; }
-.jira-group-overview small { display:block; color:#778093; }
+.jira-group-overview thead { background:#f1f3f8; font-size:12px; }
+.jira-group-overview a { color:var(--p); text-underline-offset:3px; }
+.jira-group-overview small { display:block; margin-top:2px; color:#687488; font-size:12px; }
+.jira-group-overview .jira-status { font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.jira-group-pending + .jira-group-pending { margin-top:4px; }
 .jira-view-tabs { display:flex; gap:24px; padding:0 24px; border-bottom:1px solid #eeeff5; }
 .jira-view-tabs button { position:relative; padding:16px 2px; border:0; border-radius:0; background:transparent; color:#778093; font-size:13px; white-space:nowrap; }
 .jira-view-tabs button[aria-pressed=true] { color:var(--p); font-weight:650; }
@@ -480,31 +486,42 @@ body:has(#jiraBlockedReason[open]) { overflow:hidden; }
 #jiraStatistics .jira-stats-group-table td { vertical-align:top; line-height:26px; font-variant-numeric:tabular-nums; }
 #jiraStatistics .jira-stats-group-table [data-stat-category] { padding:0 6px; line-height:26px; }
 #jiraStatistics .jira-table .jira-stat-percent { display:block; margin:2px 0 0; color:#9aa1b0; font-size:11px; line-height:16px; }
-#jiraStatsDetails { width:min(1100px,92vw); max-width:92vw; max-height:85dvh; padding:28px; border:1px solid #e8e9f0; overflow:hidden; }
+#jiraStatsDetails { width:min(1100px,92vw); max-width:92vw; max-height:85dvh; padding:24px; border:1px solid #e8e9f0; overflow:hidden; }
 #jiraStatsDetails[open] { display:grid; grid-template-rows:auto minmax(0,1fr) auto; }
-#jiraStatsItems { min-height:0; overflow:auto; }
+#jiraStatsItems { min-width:0; min-height:0; display:flex; flex-direction:column; }
+#jiraStatsItems .jira-table-scroll { overflow:auto; overscroll-behavior:contain; }
 #jiraStatsDetails::backdrop { background:#22203845; backdrop-filter:blur(2px); }
 #jiraStatsDetails h2 { margin:0 0 22px; color:#384356; }
-.jira-stats-detail-toolbar { display:flex; align-items:flex-end; flex-wrap:wrap; gap:12px 20px; margin-bottom:20px; }
+.jira-stats-detail-toolbar { display:flex; align-items:flex-end; flex-wrap:wrap; gap:8px 12px; margin-bottom:14px; }
 .jira-stats-detail-toolbar label { margin:0; width:200px; color:#596177; font-size:12px; font-weight:500; }
 .jira-stats-detail-toolbar select { min-width:0; color:#465568; font-size:13px; }
-.jira-stats-detail-updated { margin-left:auto; align-self:center; color:#8791a3; font-size:12px; }
+.jira-stats-detail-updated { margin-left:auto; align-self:flex-end; padding-bottom:10px; color:#687488; font-size:12px; }
 #jiraStatsDetails button:not(.dialog-close) { font-size:13px; color:#596177; }
 #jiraStatsDetails button:disabled { opacity:.45; cursor:not-allowed; }
-#jiraStatistics .jira-stats-detail-table { min-width:900px; table-layout:fixed; }
-#jiraStatistics .jira-stats-detail-table th:first-child { width:34%; }
-#jiraStatistics .jira-stats-detail-table th:nth-child(2) { width:12%; }
-#jiraStatistics .jira-stats-detail-table th:nth-child(3) { width:10%; }
-#jiraStatistics .jira-stats-detail-table th:nth-child(4) { width:14%; }
-#jiraStatistics .jira-stats-detail-table th:nth-child(5) { width:17%; }
-#jiraStatistics .jira-stats-detail-table th:nth-child(6) { width:13%; }
-#jiraStatsDetails .jira-execution-process { margin-top:0; gap:4px; white-space:nowrap; }
-#jiraStatsDetails footer { border-top:1px solid #eeeff5; padding-top:18px; margin-top:22px; }
-#jiraStatsMore { margin-right:auto; }
-@media(max-width:600px) {
-  #jiraStatsDetails { padding:20px; }
-  .jira-stats-detail-toolbar label { width:100%; }
-  .jira-stats-detail-updated { margin-left:0; flex:1; }
+#jiraStatistics .jira-stats-detail-table { min-width:660px; table-layout:fixed; }
+#jiraStatistics .jira-stats-detail-table :is(th,td) { text-align:left; vertical-align:top; padding:14px 16px; }
+#jiraStatistics .jira-stats-detail-table th { position:sticky; top:0; padding-block:10px; }
+#jiraStatistics .jira-stats-detail-table th:first-child { width:32%; }
+#jiraStatistics .jira-stats-detail-table th:last-child { width:20%; }
+#jiraStatsDetails .jira-status { border-radius:6px; font-size:12px; font-weight:600; }
+#jiraStatsDetails .jira-stat-issue-title,#jiraStatsDetails .jira-stat-reason { margin:4px 0 0; color:#414d60; font-size:13px; line-height:1.65; }
+#jiraStatsDetails .jira-stat-reason { white-space:pre-line; }
+.jira-stat-issue-meta { display:flex; flex-wrap:wrap; gap:2px 12px; margin-top:7px; }
+#jiraStatsDetails .jira-stat-issue-meta,#jiraStatsDetails small { color:#697588; font-size:12px; }
+.jira-stat-time { font-variant-numeric:tabular-nums; }
+#jiraStatsDetails .jira-execution-process { margin-top:6px; gap:4px; }
+#jiraStatistics .jira-stats-detail-table .jira-stat-empty { text-align:center; padding:30px; color:#697588; }
+#jiraStatsDetails footer { align-items:center; border-top:1px solid #eeeff5; padding-top:12px; margin-top:14px; }
+#statsDetailPager { min-width:0; margin-top:0; }
+@media(max-width:700px) {
+  #jiraStatsDetails { width:96vw; max-width:96vw; max-height:94dvh; padding:16px; }
+  #jiraStatsDetails h2 { margin-bottom:14px; }
+  .jira-stats-detail-toolbar label { width:auto; flex:1 1 140px; }
+  .jira-stats-detail-updated { order:1; flex-basis:100%; padding:0; }
+  #jiraStatsDetails #statsDetailPager { flex-basis:100%; gap:6px; }
+}
+@media(max-height:480px) {
+  #jiraStatsItems { display:block; overflow:auto; }
 }
 @media(max-width:1100px) { .jira-stats-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; } }
 @media(max-width:600px) { .jira-stat-card { padding:16px; } .jira-stat-card>strong { font-size:26px; } .jira-stat-card>small { font-size:11px; } }
@@ -546,4 +563,4 @@ body:has(#jiraBlockedReason[open]) { overflow:hidden; }
 .jira-pagination select,.jira-pagination input { padding:6px 8px; }
 #jiraStatsDetails footer,#jiraBlockedReason footer { flex-wrap:wrap; }
 #statsDetailPager,#executionPager { flex:1; }
-.jira-project-list .jira-pagination { padding:12px 0; }
+.jira-project-list .jira-pagination { margin-top:10px; }

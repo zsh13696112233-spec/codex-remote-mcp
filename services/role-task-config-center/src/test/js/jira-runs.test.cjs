@@ -280,19 +280,45 @@ test('execution dialog separates trigger reason from current blocking and keeps 
   await h.run('loadJiraPool()');
   assert.equal(dialog.open,false);
 });
-test('分组明细保留空闲组，一行一个运行，待分配和执行中按组显示',()=>{
+test('分组明细展示待分配或执行中的组，每个运行各占一行',()=>{
   const ctx=context();
-  ctx.overview={pending:2,groups:[{groupName:'<一组>',pendingSops:[{sopName:'修复',count:2}],runs:[
+  ctx.overview={pending:3,groups:[{groupName:'<一组>',pendingSops:[{sopName:'修复',count:2}],runs:[
     {sopName:'运行一',issueKey:'TEST-1',executorRemark:'甲',monitorUrl:'/monitor?workflowId=one'},
     {sopName:'运行二',issueKey:'TEST-2',executorRemark:'乙'}]},
-    {groupName:'空闲组',pendingSops:[],runs:[]}]};
+    {groupName:'空闲组',pendingSops:[],runs:[]},
+    {groupName:'仅待分配',pendingSops:[{sopName:'检查',count:1}],runs:[]},
+    {groupName:'仅执行中',pendingSops:[],runs:[{sopName:'构建',issueKey:'TEST-3'}]}]};
   const html=vm.runInContext('jiraGroupOverviewHtml(overview,true)',ctx);
   assert.match(html,/rowspan="2">&lt;一组&gt;/);
-  assert.match(html,/修复（2 张）/);
+  assert.match(html,/修复 <span[^>]*>2 张/);
   assert.match(html,/<a href="[^"]+one"[^>]*>运行一<\/a><small>TEST-1<\/small><\/td>\s*<td>甲/);
   assert.match(html,/运行二<small>TEST-2<\/small><\/td>\s*<td>乙/);
-  assert.match(html,/空闲组<\/th>\s*<td rowspan="1">—<\/td><td rowspan="1">0<\/td><td>—<\/td><td>—/);
-  assert.doesNotMatch(html,/最近采集/);
+  assert.match(html,/仅待分配/);
+  assert.match(html,/仅执行中/);
+  assert.match(html,/活跃分组<\/span><strong>3</);
+  assert.doesNotMatch(html,/空闲组|最近采集/);
+});
+test('只按活跃组分页，刷新后收敛页码，全部空闲时隐藏明细和分页',()=>{
+  const ctx=context();
+  const idle={groupName:'空闲组',pendingSops:[],runs:[]};
+  ctx.overview={pending:11,groups:Array.from({length:11},(_,i)=>[
+    idle,{groupName:`活跃组-${i+1}`,pendingSops:[{sopName:'检查',count:1}],runs:[]}
+  ]).flat()};
+  const render=()=>vm.runInContext('jiraGroupOverviewHtml(overview,true)',ctx);
+  vm.runInContext("jiraPage('projects').page=2",ctx);
+  let html=render();
+  assert.match(html,/活跃组-11</);
+  assert.doesNotMatch(html,/空闲组|活跃组-10</);
+  assert.equal(vm.runInContext("jiraPage('projects').total",ctx),11);
+  ctx.overview.groups.pop();
+  ctx.overview.pending=10;
+  assert.match(render(),/活跃组-10</);
+  assert.equal(vm.runInContext("jiraPage('projects').page",ctx),1);
+  ctx.overview={pending:0,groups:[idle]};
+  html=render();
+  assert.match(html,/活跃分组<\/span><strong>0</);
+  assert.doesNotMatch(html,/分组明细|projectPager/);
+  assert.equal(vm.runInContext("jiraPage('projects').total",ctx),0);
 });
 test('pool refresh preserves overview disclosure state and uses only submitted filters',async()=>{
   const h=poolFixture();
@@ -300,7 +326,7 @@ test('pool refresh preserves overview disclosure state and uses only submitted f
   h.elements['#poolProject']={value:'UNSUBMITTED'};
   h.run("poolFilters={project:'TEST',task:'任务',state:'pending'};jiraView='collections'");
   let request;
-  h.ctx.api=async url=>{request=url;return {...h.result,groupOverview:{pending:2,groups:[{groupName:'测试',pendingSops:[],runs:[]}]},schedules:[{name:'任务',nextAt:'later'}]}};
+  h.ctx.api=async url=>{request=url;return {...h.result,groupOverview:{pending:2,groups:[{groupName:'测试',pendingSops:[{sopName:'检查',count:2}],runs:[]}]},schedules:[{name:'任务',nextAt:'later'}]}};
   await h.run('loadJiraPool()');
   const query=new URLSearchParams(request.split('?')[1]);
   assert.equal(query.get('project'),'TEST');

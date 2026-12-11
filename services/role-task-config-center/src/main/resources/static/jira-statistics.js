@@ -49,6 +49,25 @@ async function loadJiraStatistics({background=false}={}){
  }catch(e){if(current())$('#jiraStatsNotice').textContent='统计更新失败，已保留上次数据，请刷新重试。';return false}
  finally{if(version===jiraStatsVersion)jiraStatsBusy=false}
 }
+function jiraStatDetailRow(item, labels, groupLabel) {
+ const category = labels[item.status];
+ const outcome = ({passed:'流程通过', blocked:'流程阻断', cancelled:'人工取消', no_task:'无待处理任务'})[item.flowStatus]
+   || category || '历史结果未确认';
+ const tone = item.flowStatus === 'passed' || ['completed_no_submission','fully_submitted','limited_submitted'].includes(item.status)
+   ? 'success' : ['blocked','rework_required','external_condition_limited'].includes(item.status) ? 'waiting' : item.status === 'abnormal' ? 'failed' : '';
+ const sop = item.sopName || '历史 SOP 未记录';
+ const groups = item.groupIds.map(groupName).join('、');
+ return `<tr>
+   <td><strong>${esc(item.issueKey)}</strong><p class="jira-stat-issue-title">${esc(item.title)}</p>
+     <div class="jira-stat-issue-meta"><span>${groupLabel} · ${esc(groups || '—')}</span><span>开发人 · ${esc(item.developer || '—')}</span></div></td>
+   <td><span class="jira-status ${tone}">${esc(outcome)}</span>
+     ${item.reprocessing ? `<span class="jira-status running">${item.finishedAt ? '重新处理中' : '处理中'}</span>` : ''}
+     <small>${esc(sop)}${category && category !== outcome ? ' · ' + esc(category) : ''}</small>
+     ${item.reason ? `<p class="jira-stat-reason">${esc(item.reason)}</p>` : ''}</td>
+   <td><div class="jira-stat-time">${item.finishedAt ? esc(time(item.finishedAt)) : '—'}</div>
+     ${item.monitorUrl ? `<a class="jira-execution-process" href="${esc(item.monitorUrl)}" target="_blank" rel="noopener">查看本轮过程 <span aria-hidden="true">↗</span></a>` : ''}</td>
+ </tr>`;
+}
 let jiraStatsDetailVersion=0;
 async function showJiraStatItems(filters,refresh=false){
  if(!refresh)resetJiraPage('statDetails');
@@ -57,7 +76,8 @@ async function showJiraStatItems(filters,refresh=false){
  if(!dialog.open)dialog.showModal();
  try{const result=await api('/api/jira-statistics/items?'+new URLSearchParams({...filters,...jiraPageParams('statDetails')}));if(version!==jiraStatsDetailVersion||!dialog.open||dialog!==$('#jiraStatsDetails'))return;
  const labels={external_condition_limited:'外部条件受限',submission_unknown:'流程通过（提交未确认）',no_task:'无待处理任务',rework_required:'审核不通过（待返工）',completed_no_submission:'通过无提交',fully_submitted:'完整提交',limited_submitted:'受限提交',blocked:'阻断',abnormal:'异常',cancelled:'取消',unknown:'历史结果未确认',pending:'尚无最终结果'};
- $('#jiraStatsItems').innerHTML=`<div class="jira-stats-detail-toolbar"><label>结果分类<select id="jiraStatsCategory">${[['','全部'],['passed','通过'],['other','其他'],...Object.entries(labels).filter(([key])=>!['rework_required','abnormal','submission_unknown'].includes(key))].map(([k,v])=>`<option value="${k}" ${filters.category===k?'selected':''}>${v}</option>`).join('')}</select></label><span class="jira-stats-detail-updated">查询时间：${esc(time(result.generatedAt))}</span><button type="button" id="jiraStatsDetailRefresh">刷新</button></div><div class="jira-table-scroll"><table class="jira-table jira-stats-detail-table"><thead><tr><th>工单</th><th>${filters.bySop?'执行分组':'来源分组'}</th><th>开发人</th><th>最后结果</th><th>结束时间</th><th>操作</th></tr></thead><tbody>${result.items.map(r=>`<tr><td><strong>${esc(r.issueKey)}</strong><small>${esc(r.title)}</small></td><td>${r.groupIds.map(g=>esc(groupName(g))).join('、')}</td><td>${esc(r.developer)}</td><td><span class="jira-status ${r.flowStatus==='passed'||r.status==='completed_no_submission'||r.status==='fully_submitted'||r.status==='limited_submitted'?'success':['blocked','rework_required'].includes(r.status)?'waiting':r.status==='abnormal'?'failed':''}">${esc(({passed:'流程通过',blocked:'流程阻断',cancelled:'人工取消',no_task:'无待处理任务'})[r.flowStatus]||labels[r.status]||'历史结果未确认')}<small>${esc(r.sopName||'历史 SOP 未记录')} · ${esc(labels[r.status]||'')}</small></span>${r.reason?`<small>${esc(r.reason)}</small>`: ''}${r.reprocessing?(r.finishedAt?'<small>重新处理中</small>':'<small>处理中</small>'):''}</td><td class="jira-pool-time">${r.finishedAt?esc(time(r.finishedAt)):'—'}</td><td>${r.monitorUrl?`<a class="jira-execution-process" href="${esc(r.monitorUrl)}" target="_blank" rel="noopener">查看本轮过程 <span aria-hidden="true">↗</span></a>`:'—'}</td></tr>`).join('')||'<tr><td colspan="6">暂无工单</td></tr>'}</tbody></table></div>`;
+ $('#jiraStatsItems').innerHTML=`<div class="jira-stats-detail-toolbar"><label>结果分类<select id="jiraStatsCategory">${[['','全部'],['passed','通过'],['other','其他'],...Object.entries(labels).filter(([key])=>!['rework_required','abnormal','submission_unknown'].includes(key))].map(([k,v])=>`<option value="${k}" ${filters.category===k?'selected':''}>${v}</option>`).join('')}</select></label><span class="jira-stats-detail-updated">查询时间：${esc(time(result.generatedAt))}</span><button type="button" id="jiraStatsDetailRefresh">刷新</button></div><div class="jira-table-scroll"><table class="jira-table jira-stats-detail-table"><thead><tr><th>工单信息</th><th>最后结果</th><th>结束时间</th></tr></thead>
+   <tbody>${result.items.map(item=>jiraStatDetailRow(item, labels, filters.bySop?'执行分组':'来源分组')).join('')||'<tr><td class="jira-stat-empty" colspan="3">暂无工单</td></tr>'}</tbody></table></div>`;
  $('#jiraStatsCategory').onchange=e=>showJiraStatItems({...filters,category:e.target.value});
  $('#jiraStatsDetailRefresh').onclick=()=>showJiraStatItems(filters,true);
  mountJiraPager('statDetails','#statsDetailPager',result,()=>showJiraStatItems(filters,true));return true;
