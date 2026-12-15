@@ -472,6 +472,36 @@ class SidecarInternalApiTests(unittest.TestCase):
         self.assertEqual(renewed.status_code, 200)
         return str(renewed.json()["lease"]["leaseToken"])
 
+    def test_auth_observes_registration_and_token_changes_on_next_request(self):
+        def status(token):
+            return self.client.get("/internal/v1/workflows/missing", headers=self._auth(token)).status_code
+
+        # 已通过认证的请求访问不存在的工作流返回 404，认证失败返回 401。
+        self.assertEqual(status("token-a"), 404)
+        os.environ["SIDECAR_TOKEN_B"] = "token-a"
+        self.assertEqual(status("token-a"), 401)
+        os.environ["SIDECAR_TOKEN_B"] = "new-b"
+        self.assertEqual(status("token-b"), 401)
+        self.assertEqual(status("new-b"), 404)
+
+        path = Path(self.directory.name, "fixture.token")
+        path.write_text("first", encoding="utf-8")
+        with self.store._connect() as db:
+            db.execute("""UPDATE registered_agents SET config=json_set(
+                json_remove(config,'$.sidecar_token_env'),'$.sidecar_token_file',?)
+                WHERE id='supervisor-a'""", (str(path),))
+        self.assertEqual(status("token-a"), 401)
+        self.assertEqual(status("first"), 404)
+        path.write_text("other", encoding="utf-8")
+        self.assertEqual(status("first"), 401)
+        self.assertEqual(status("other"), 404)
+        with self.store._connect() as db:
+            db.execute("""UPDATE registered_agents SET config=json_set(config,'$.enabled',json('false'))
+                WHERE id='supervisor-a'""")
+            db.execute("UPDATE registered_agents SET deleted_at=? WHERE id='supervisor-b'", (utc_now(),))
+        self.assertEqual(status("other"), 401)
+        self.assertEqual(status("new-b"), 401)
+
     def test_auth_isolation_status_codes_and_sanitized_context(self) -> None:
         lease_a = self._claim("api-a", "supervisor-a", "token-a")
         self._claim("api-b", "supervisor-b", "token-b")
@@ -528,6 +558,43 @@ class SidecarInternalApiTests(unittest.TestCase):
         self.assertNotIn("supervisor", workflow)
         self.assertNotIn("assistant", workflow)
         self.assertNotIn("threadId", workflow["nodes"][0])
+
+    def test_batch_resolves_each_node_and_turn_once_without_leaking_turn_ids(self):
+        spec = remote_workflow("batch")
+        spec["nodes"].append({"id": "b", "agentId": "supervisor-a", "prompt": "b", "dependsOn": ["a"]})
+        lease = self._claim("batch", "supervisor-a", "token-a", spec)
+        headers = self._auth("token-a", lease)
+        path = "/internal/v1/workflows/batch/events:batch"
+        with self.store._connect() as db:
+            db.execute("""UPDATE workflow_nodes SET attempt_count=2, turn_id='current-turn'
+                WHERE workflow_id='batch' AND node_id='a'""")
+            db.execute("""INSERT INTO workflow_node_attempts
+                (workflow_id,node_id,attempt_number,status,turn_id,archived_at)
+                VALUES ('batch','a',1,'failed','old-turn',?)""", (utc_now(),))
+
+        pairs = [('a', 'current-turn'), ('a', 'old-turn'), ('a', 'unknown-turn'), ('b', 'current-turn')]
+        events = [{"eventId": str(i), "nodeId": node, "type": "appserver.item/completed",
+                   "payload": {"attemptNumber": 999, "message": {"params": {"turnId": turn}}}}
+                  for i, (node, turn) in enumerate(pairs * 16)]
+        with patch.object(WorkflowStore, "_event_attempt", wraps=WorkflowStore._event_attempt) as lookup:
+            response = self.client.post(path, headers=headers, json={"events": events})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(lookup.call_count, len(pairs))
+        stored = self.store.list_events("batch")[-64:]
+        self.assertEqual([e["sequence"] for e in stored], response.json()["sequences"])
+        self.assertEqual([e["payload"].get("attemptNumber") for e in stored], [2, 1, None, None] * 16)
+        self.assertNotIn("-turn", json.dumps(stored))
+
+        # 上批未匹配的步骤后来绑定了轮次，下一批必须重新查；非法步骤不能造成部分写入。
+        with self.store._connect() as db:
+            db.execute("UPDATE workflow_nodes SET turn_id='current-turn' WHERE workflow_id='batch' AND node_id='b'")
+        later = {**events[3], "eventId": "later"}
+        invalid = {**later, "eventId": "bad", "nodeId": "missing"}
+        rejected = self.client.post(path, headers=headers, json={"events": [later, invalid]})
+        self.assertEqual(rejected.status_code, 404)
+        self.assertEqual(self.store.list_events("batch")[-1], stored[-1])
+        self.assertEqual(self.client.post(path, headers=headers, json={"events": [later]}).status_code, 200)
+        self.assertEqual(self.store.list_events("batch")[-1]["payload"]["attemptNumber"], 0)
 
     def test_event_retry_and_stale_lease_conflict(self) -> None:
         lease = self._claim("api-events", "supervisor-a", "token-a")

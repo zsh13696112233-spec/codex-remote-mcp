@@ -6,6 +6,7 @@ import sqlite3
 from collections import defaultdict
 import uuid
 
+from workflow_database import database_call
 from workflow_jira import ISSUE_KEY, server_key, normalize_config
 
 
@@ -39,6 +40,10 @@ def initialize(db):
                   WHERE poll_batch_id IS NOT NULL""")
     db.execute("""CREATE INDEX IF NOT EXISTS idx_jira_poll_waiting ON jira_collections(created_at)
                   WHERE source='poll' AND state='waiting'""")
+    db.execute("""CREATE INDEX IF NOT EXISTS idx_jira_poll_collecting ON jira_collections(request_id)
+                  WHERE source='poll' AND state='collecting'""")
+    db.execute("""CREATE INDEX IF NOT EXISTS idx_jira_pending_request ON jira_pool_items(request_id)
+                  WHERE state='pending'""")
     if 'people_json' not in {r[1] for r in db.execute('PRAGMA table_info(jira_pool_items)')}:
         db.execute('ALTER TABLE jira_pool_items ADD COLUMN people_json TEXT')
     if 'candidate_queued_at' not in {r[1] for r in db.execute('PRAGMA table_info(jira_pool_items)')}:
@@ -97,7 +102,22 @@ def sync_polling(store, body):
         db.execute('DELETE FROM jira_polling_scopes')
         db.executemany('INSERT INTO jira_polling_scopes(task_id,group_id,config_json,sop_id,sop_name) VALUES(?,?,?,?,?)',
                        [(task, v[0], v[1], v[3], v[4]) for task, v in tasks.items()])
-        for row in db.execute("SELECT * FROM jira_collections WHERE source='poll' AND (state IN ('waiting','collecting') OR (state='ready' AND EXISTS (SELECT 1 FROM jira_pool_items p WHERE p.request_id=jira_collections.request_id AND p.state='pending')))").fetchall():
+        # 持有写锁时只核对未完成的采集和仍有待领取工单的批次。
+        # 先按待领取请求去重，再按主键查批次，避免从历史采集逐条反查工单。
+        active = db.execute("""
+            SELECT * FROM jira_collections INDEXED BY idx_jira_poll_waiting
+            WHERE source='poll' AND state='waiting'
+            UNION ALL
+            SELECT * FROM jira_collections INDEXED BY idx_jira_poll_collecting
+            WHERE source='poll' AND state='collecting'
+            UNION ALL
+            SELECT c.* FROM (
+                SELECT DISTINCT request_id FROM jira_pool_items INDEXED BY idx_jira_pending_request
+                WHERE state='pending'
+            ) p CROSS JOIN jira_collections c USING(request_id)
+            WHERE c.source='poll' AND c.state='ready'
+        """).fetchall()
+        for row in active:
             target = tasks.get(row['task_id'])
             if not target or (target[0], target[1], target[3]) != (row['group_id'], row['config_json'], row['sop_id']):
                 db.execute("UPDATE jira_collections SET state='cancelled',reason='任务已停用或查询配置已变化。' WHERE request_id=?", (row['request_id'],))
@@ -521,18 +541,19 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
                     SELECT 1 FROM workflow_jira_runs j JOIN workflow_sop_context s USING(workflow_id)
                     JOIN workflow_task_bindings t USING(workflow_id) JOIN workflow_allocations a USING(workflow_id)
                     WHERE t.task_definition_id=c.task_id AND a.group_id=c.group_id AND j.server_key=b.server_key AND j.issue_key=b.issue_key AND s.sop_id=:sop_id))'''
+    # 标题和人员只在所选 SOP 的来源中取最新值，旧采集可通过已绑定的运行确认归属。
+    sop_scope = '''(:sop_id='' OR c.sop_id=:sop_id OR (c.sop_id IS NULL AND EXISTS (
+            SELECT 1 FROM workflow_jira_runs j JOIN workflow_sop_context s USING(workflow_id)
+            JOIN workflow_task_bindings t USING(workflow_id) JOIN workflow_allocations a USING(workflow_id)
+            WHERE j.server_key=p.server_key AND j.issue_key=p.issue_key AND s.sop_id=:sop_id
+                AND t.task_definition_id=c.task_id AND a.group_id=c.group_id)))'''
+    # 排序只携带编号、状态和时间。最新标题与当前状态可能来自不同的采集批次。
     query = f'''WITH ranked AS (
-        SELECT p.*,c.name,c.group_id,c.task_id,c.created_at,c.finished_at,c.source,
-            MAX(c.finished_at) OVER issue AS collected_at,
+        SELECT p.id,p.server_key,p.issue_key,p.state,p.workflow_id,
+            FIRST_VALUE(c.finished_at) OVER issue AS collected_at,
+            FIRST_VALUE(p.id) OVER issue AS title_id,
             MIN(CASE WHEN p.state IN ('pending','reserved') AND c.state='ready'
                 THEN COALESCE(p.candidate_queued_at,c.finished_at,c.created_at) END) OVER issue AS queued_at,
-            FIRST_VALUE(p.title) OVER (PARTITION BY p.server_key,p.issue_key ORDER BY c.finished_at DESC,p.id DESC) AS latest_title,
-            FIRST_VALUE(p.details_json) OVER (PARTITION BY p.server_key,p.issue_key
-                ORDER BY (json_extract(p.details_json,'$.issueType') IS NOT NULL
-                    OR json_extract(p.details_json,'$.priority') IS NOT NULL) DESC,
-                    (p.details_json IS NOT NULL) DESC,p.details_checked_at DESC,p.id DESC) AS latest_details,
-            FIRST_VALUE(p.people_json) OVER (PARTITION BY p.server_key,p.issue_key
-                ORDER BY COALESCE(json_extract(p.people_json,'$.collectedAt'),c.finished_at) DESC,p.id DESC) AS latest_people,
             ROW_NUMBER() OVER (PARTITION BY p.server_key,p.issue_key ORDER BY
                 CASE
                     WHEN w.status NOT IN ('completed','failed','cancelled') OR EXISTS (
@@ -543,12 +564,11 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
                 END,c.finished_at DESC,p.id DESC) AS position
         FROM jira_pool_items p JOIN jira_collections c USING(request_id)
         LEFT JOIN workflows w ON w.workflow_id=p.workflow_id
-        WHERE (:sop_id='' OR c.sop_id=:sop_id OR (c.sop_id IS NULL AND EXISTS (
-            SELECT 1 FROM workflow_jira_runs j JOIN workflow_sop_context s USING(workflow_id)
-            JOIN workflow_task_bindings t USING(workflow_id) JOIN workflow_allocations a USING(workflow_id)
-            WHERE j.server_key=p.server_key AND j.issue_key=p.issue_key AND s.sop_id=:sop_id
-                AND t.task_definition_id=c.task_id AND a.group_id=c.group_id)))
-        WINDOW issue AS (PARTITION BY p.server_key,p.issue_key)
+        WHERE {sop_scope} AND (:project='' OR p.issue_key=:project COLLATE NOCASE
+            OR substr(p.issue_key,1,instr(p.issue_key,'-')-1)=:project COLLATE NOCASE
+            OR substr(p.issue_key,instr(p.issue_key,'-')+1)=:project)
+        WINDOW issue AS (PARTITION BY p.server_key,p.issue_key ORDER BY c.finished_at DESC,p.id DESC
+            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
     ), current_items AS (
         SELECT r.*,CASE
                 WHEN :sop_id<>'' THEN (
@@ -573,33 +593,22 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
         WHERE r.position=1
     ), board_items AS (
         SELECT (SELECT MIN(p.id) FROM jira_pool_items p WHERE p.server_key=r.server_key AND p.issue_key=r.issue_key) AS id,
-            r.request_id,r.server_key,r.issue_key,r.latest_title AS title,r.latest_people AS people_json,r.latest_details AS details_json,
+            r.id AS item_id,r.server_key,r.issue_key,t.title,
             CASE WHEN w.workflow_id IS NOT NULL THEN 'bound' WHEN :sop_id<>'' AND r.state='bound' THEN 'consumed' ELSE r.state END AS state,
-            r.reservation_id,w.workflow_id,r.name,r.group_id,r.task_id,r.created_at,r.finished_at,
-            r.collected_at,r.queued_at,r.source,w.status AS run_status,w.finished_at AS run_finished_at,
-            w.termination_json,h.started_at,
-            EXISTS (SELECT 1 FROM workflow_machine_claims m WHERE m.workflow_id=w.workflow_id)
-                AND w.status IN ('completed','failed','cancelled') AS stop_pending,
-            json_extract(gate.business_result_json,'$.reasonCategory') AS waitingCategory,
-            CASE WHEN json_extract(gate.business_result_json,'$.reasonCategory')='external_condition_limited'
-                 THEN json_extract(gate.business_result_json,'$.reason') END AS waitingReason, gate.kind AS waitingFor
-        FROM current_items r LEFT JOIN workflows w ON w.workflow_id=r.current_workflow_id
-        LEFT JOIN jira_execution_history h ON h.workflow_id=w.workflow_id
-        LEFT JOIN workflow_advance_gates gate ON gate.rowid=(
-            SELECT g.rowid FROM workflow_advance_gates g WHERE g.workflow_id=w.workflow_id
-            AND g.status IN ('pending','held') ORDER BY g.created_at DESC LIMIT 1)
+            w.workflow_id,r.collected_at,r.queued_at,w.status AS run_status
+        FROM current_items r JOIN jira_pool_items t ON t.id=r.title_id
+        LEFT JOIN workflows w ON w.workflow_id=r.current_workflow_id
     )
     SELECT b.* FROM board_items b
-    WHERE (:project='' OR b.issue_key=:project COLLATE NOCASE
-        OR substr(b.issue_key,1,instr(b.issue_key,'-')-1)=:project COLLATE NOCASE
-        OR substr(b.issue_key,instr(b.issue_key,'-')+1)=:project)
-        AND (:state='' OR COALESCE(b.run_status,b.state)=:state)
+    WHERE (:state='' OR COALESCE(b.run_status,b.state)=:state)
         AND EXISTS (SELECT 1 FROM jira_pool_items p JOIN jira_collections c USING(request_id)
             WHERE p.server_key=b.server_key AND p.issue_key=b.issue_key AND {source_filters})
     '''
     params = {'group_id': group_id, 'project': project.strip(), 'task': task.strip(),
               'sop_id': sop_id, 'state': state, 'before': before, 'limit': limit + 1}
     with store._connect() as db:
+        # 仅本次看板连接使用内存排序，避免自动刷新反复写入 SQLite 临时文件。
+        db.execute('PRAGMA temp_store=MEMORY')
         # 页面、汇总与来源读取同一快照，避免采集或绑定途中出现不一致。
         db.execute('BEGIN')
         # 每张匹配工单只投影一次，连接关闭时 SQLite 自动释放这张临时表。
@@ -610,8 +619,37 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
             total = db.execute('SELECT COUNT(*) FROM filtered_jira_issues').fetchone()[0]
             pagination, offset = page_window(total, page, limit)
         params['offset'] = offset
-        rows = db.execute('''SELECT * FROM filtered_jira_issues WHERE (:before IS NULL OR id<:before)
-            ORDER BY id DESC LIMIT :limit OFFSET :offset''', params).fetchall()
+        # 只为当前页补齐展示数据。指定 SOP 时 Jira 属性仍取跨 SOP 最近一次采集；
+        # 全部 SOP 时优先保留有类型或优先级的详情。
+        rows = db.execute(f'''WITH page AS (
+            SELECT * FROM filtered_jira_issues WHERE (:before IS NULL OR id<:before)
+            ORDER BY id DESC LIMIT :limit OFFSET :offset
+        )
+        SELECT b.id,i.request_id,b.server_key,b.issue_key,b.title,
+            (SELECT p.people_json FROM jira_pool_items p JOIN jira_collections c USING(request_id)
+                WHERE p.server_key=b.server_key AND p.issue_key=b.issue_key AND {sop_scope}
+                ORDER BY COALESCE(json_extract(p.people_json,'$.collectedAt'),c.finished_at) DESC,p.id DESC LIMIT 1) AS people_json,
+            (SELECT p.details_json FROM jira_pool_items p
+                WHERE p.server_key=b.server_key AND p.issue_key=b.issue_key AND p.details_json IS NOT NULL
+                ORDER BY CASE WHEN :sop_id='' THEN json_extract(p.details_json,'$.issueType') IS NOT NULL
+                    OR json_extract(p.details_json,'$.priority') IS NOT NULL END DESC,
+                    p.details_checked_at DESC,p.id DESC LIMIT 1) AS details_json,
+            b.state,i.reservation_id,b.workflow_id,c.name,c.group_id,c.task_id,c.created_at,c.finished_at,
+            b.collected_at,b.queued_at,c.source,b.run_status,w.finished_at AS run_finished_at,
+            w.termination_json,h.started_at,
+            EXISTS (SELECT 1 FROM workflow_machine_claims m WHERE m.workflow_id=w.workflow_id)
+                AND w.status IN ('completed','failed','cancelled') AS stop_pending,
+            json_extract(gate.business_result_json,'$.reasonCategory') AS waitingCategory,
+            CASE WHEN json_extract(gate.business_result_json,'$.reasonCategory')='external_condition_limited'
+                 THEN json_extract(gate.business_result_json,'$.reason') END AS waitingReason, gate.kind AS waitingFor
+        FROM page b JOIN jira_pool_items i ON i.id=b.item_id
+        JOIN jira_collections c ON c.request_id=i.request_id
+        LEFT JOIN workflows w ON w.workflow_id=b.workflow_id
+        LEFT JOIN jira_execution_history h ON h.workflow_id=w.workflow_id
+        LEFT JOIN workflow_advance_gates gate ON gate.rowid=(
+            SELECT g.rowid FROM workflow_advance_gates g WHERE g.workflow_id=w.workflow_id
+            AND g.status IN ('pending','held') ORDER BY g.created_at DESC LIMIT 1)
+        ORDER BY b.id DESC''', params).fetchall()
         collections, collection_pagination = [], {}
         if include_collections:
             collections, collection_pagination = collection_page_rows(
@@ -622,10 +660,10 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
             SUM(CASE WHEN run_status='running' THEN 1 ELSE 0 END) AS running
             FROM filtered_jira_issues GROUP BY substr(issue_key,1,instr(issue_key,'-')-1) ORDER BY project''').fetchall()
         projects = {row['project']: {**row, 'executorGroups': []} for row in project_rows}
-        # 先去重项目与来源分组，再关联登记数量，避免多工单、多次采集重复计算机器。
+        # 从筛选结果按工单索引找来源，避免小范围查询仍遍历所有派发记录。
         group_counts = db.execute(f'''WITH project_groups AS (
             SELECT DISTINCT substr(b.issue_key,1,instr(b.issue_key,'-')-1) AS project,c.group_id
-            FROM filtered_jira_issues b JOIN jira_pool_items p ON p.server_key=b.server_key AND p.issue_key=b.issue_key
+            FROM filtered_jira_issues b CROSS JOIN jira_pool_items p USING(server_key,issue_key)
             JOIN jira_collections c ON c.request_id=p.request_id
             WHERE {source_filters}
         ), counts AS (
@@ -648,15 +686,7 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
         items = []
         for row in page_rows:
             item = dict(row)
-            details = item.pop('details_json')
-            if sop_id:
-                # Jira 属性来自最新采集，与执行结果的 SOP 范围独立。
-                latest = db.execute("""SELECT details_json FROM jira_pool_items
-                    WHERE server_key=? AND issue_key=? AND details_json IS NOT NULL
-                    ORDER BY details_checked_at DESC,id DESC LIMIT 1""", (row['server_key'], row['issue_key'])).fetchone()
-                if latest:
-                    details = latest[0]
-            item.update(json.loads(details or '{}'))
+            item.update(json.loads(item.pop('details_json') or '{}'))
             item.setdefault('issueType', None)
             item.setdefault('priority', None)
             people_value = item.pop('people_json')
@@ -707,16 +737,27 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
                 'nextCursor': rows[limit - 1]['id'] if len(rows) > limit else None}
 
 
-async def tick(gateway, *, interrupted=False):
-    with gateway.store._connect() as db:
+def _waiting_poll_requests(store, *, interrupted: bool) -> list[str]:
+    with store._connect() as db:
         # 单一中央采集循环已确认上一轮退出，才结清其遗留记录；慢查询仍由原轮次完成。
         if interrupted:
             from workflow_store import utc_now
-            db.execute("""UPDATE jira_collections SET state='failed',reason='上一轮采集异常退出。',finished_at=?
+            db.execute("""UPDATE jira_collections INDEXED BY idx_jira_poll_collecting
+                SET state='failed',reason='上一轮采集异常退出。',finished_at=?
                 WHERE source='poll' AND state='collecting'""", (utc_now(),))
-        rows = db.execute("SELECT MIN(request_id) AS request_id FROM jira_collections WHERE state='waiting' AND source='poll' GROUP BY COALESCE(poll_batch_id,request_id) ORDER BY MIN(created_at) LIMIT 10").fetchall()
-    for row in rows:
-        await collect(gateway, row['request_id'])
+        # 按来源查找会遍历历史轮询记录，空队列也只扫描待采集索引。
+        rows = db.execute("""SELECT MIN(request_id) AS request_id
+            FROM jira_collections INDEXED BY idx_jira_poll_waiting
+            WHERE source='poll' AND state='waiting'
+            GROUP BY COALESCE(poll_batch_id,request_id)
+            ORDER BY MIN(created_at) LIMIT 10""")
+        return [row['request_id'] for row in rows]
+
+
+async def tick(gateway, *, interrupted=False):
+    request_ids = await database_call(_waiting_poll_requests, gateway.store, interrupted=interrupted)
+    for request_id in request_ids:
+        await collect(gateway, request_id)
     from jira_issue_details import backfill
     await asyncio.to_thread(backfill, gateway.store)
 

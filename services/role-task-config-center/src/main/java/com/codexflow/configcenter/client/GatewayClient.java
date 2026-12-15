@@ -39,6 +39,10 @@ public class GatewayClient {
     return exchange("POST", path, body);
   }
 
+  public JsonNode revealJiraToken(String id, JsonNode body) {
+    return exchange("POST", "/jira-accounts/" + id + "/reveal-token", body, true);
+  }
+
   public JsonNode put(String path, JsonNode body) {
     return exchange("PUT", path, body);
   }
@@ -102,15 +106,16 @@ public class GatewayClient {
 
   /** 构建并执行 HTTP 请求，将成功响应解析为 JSON，并统一转换网络异常。 */
   private JsonNode exchange(String method, String path, JsonNode body) {
-    return exchange(method, path, body, Duration.ofSeconds(30));
+    return exchange(method, path, body, false);
   }
 
-  private JsonNode exchange(String method, String path, JsonNode body, Duration timeout) {
+  private JsonNode exchange(String method, String path, JsonNode body, boolean jiraTokenView) {
     try {
       HttpRequest.Builder request =
           HttpRequest.newBuilder(gatewayBaseUri.resolve(path))
-              .timeout(timeout)
+              .timeout(Duration.ofSeconds(30))
               .header("Accept", "application/json");
+      if (jiraTokenView) request.header("X-Jira-Token-View", "1");
       if (body == null) {
         request.method(method, HttpRequest.BodyPublishers.noBody());
       } else {

@@ -589,7 +589,7 @@ class WorkflowGateway:
         if not presented or len(presented) > 8192:
             raise PermissionError("Sidecar 认证失败。")
         matched: list[str] = []
-        for agent in self.orchestrator.load_agents().values():
+        for agent in self.registry.sidecar_configs():
             if agent.orchestration_mode != "remote_sidecar" or not agent.enabled:
                 continue
             try:
@@ -1853,7 +1853,7 @@ async def manage_machines(request: Request) -> Response:
 
 async def internal_group_agents(request: Request) -> Response:
     try:
-        gateway, supervisor_id = _sidecar_identity(request)
+        gateway, supervisor_id = await _sidecar_identity(request)
         rows = await _database_call(gateway.registry.rows)
         allowed = await _database_call(gateway.store.sidecar_agent_ids, supervisor_id,
                                        request.headers.get("X-Workflow-Lease"))
@@ -1877,9 +1877,11 @@ async def internal_group_agents(request: Request) -> Response:
         return _internal_error_response(error)
 
 
-def _sidecar_identity(request: Request) -> tuple[WorkflowGateway, str]:
+async def _sidecar_identity(request: Request) -> tuple[WorkflowGateway, str]:
     gateway: WorkflowGateway = request.app.state.gateway
-    supervisor_id = gateway.authenticate_sidecar(request.headers.get("Authorization"))
+    supervisor_id = await _database_call(
+        gateway.authenticate_sidecar, request.headers.get("Authorization")
+    )
     return gateway, supervisor_id
 
 
@@ -2054,7 +2056,7 @@ def _sanitize_sidecar_event_payload(value: Any, *, parent_key: str = "") -> Any:
 
 async def sidecar_heartbeat(request: Request) -> Response:
     try:
-        gateway, supervisor_id = _sidecar_identity(request)
+        gateway, supervisor_id = await _sidecar_identity(request)
         payload = await request.json()
         if not isinstance(payload, dict):
             raise ValueError("请求体必须是 JSON 对象。")
@@ -2067,7 +2069,7 @@ async def sidecar_heartbeat(request: Request) -> Response:
 
 async def internal_get_workflow(request: Request) -> Response:
     try:
-        gateway, supervisor_id = _sidecar_identity(request)
+        gateway, supervisor_id = await _sidecar_identity(request)
         workflow_id = request.path_params["workflow_id"]
         await _database_call(
             gateway.store.validate_sidecar_access, supervisor_id, workflow_id
@@ -2080,7 +2082,7 @@ async def internal_get_workflow(request: Request) -> Response:
 
 async def internal_get_node(request: Request) -> Response:
     try:
-        gateway, supervisor_id = _sidecar_identity(request)
+        gateway, supervisor_id = await _sidecar_identity(request)
         workflow_id = request.path_params["workflow_id"]
         await _database_call(
             gateway.store.validate_sidecar_access, supervisor_id, workflow_id
@@ -2105,7 +2107,7 @@ def _lease_header(request: Request) -> str:
 async def _validate_internal_write(
     request: Request,
 ) -> tuple[WorkflowGateway, str, str, str]:
-    gateway, supervisor_id = _sidecar_identity(request)
+    gateway, supervisor_id = await _sidecar_identity(request)
     workflow_id = request.path_params["workflow_id"]
     lease_token = _lease_header(request)
     await _database_call(
@@ -2264,16 +2266,12 @@ async def internal_add_events(request: Request) -> Response:
             message = event_payload.get("message")
             params = message.get("params") if isinstance(message, dict) else None
             turn_id = params.get("turnId") if isinstance(params, dict) else None
-            if node_id is not None and isinstance(turn_id, str):
-                attempt_number = await _database_call(
-                    gateway.store.event_attempt, workflow_id, str(node_id), turn_id
-                )
-                if attempt_number is not None:
-                    safe_payload["attemptNumber"] = attempt_number
             events.append(
                 {
                     "workflow_id": workflow_id,
                     "node_id": str(node_id) if node_id is not None else None,
+                    # 仅供本批事务匹配执行版本，不写入已脱敏的事件正文。
+                    "turn_id": turn_id if isinstance(turn_id, str) else None,
                     "source": source,
                     "event_type": event_type,
                     "payload": safe_payload,

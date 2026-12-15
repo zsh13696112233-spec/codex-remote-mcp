@@ -1,6 +1,7 @@
 package com.codexflow.configcenter.domain;
 
 import com.codexflow.configcenter.client.GatewayClient;
+import com.codexflow.configcenter.client.GatewayFailure;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -41,6 +42,25 @@ public class JiraAccountService {
   public JsonNode test(String id, JsonNode body) {
     GroupService.validateId(id);
     return gateway.post("/jira-accounts/" + id + "/test", body);
+  }
+
+  public JsonNode revealToken(String id, JsonNode body) {
+    GroupService.validateId(id);
+    JsonNode result;
+    try {
+      result = gateway.revealJiraToken(id, body);
+    } catch (GatewayFailure error) {
+      switch (error.getStatusCode()) {
+        case 409 -> throw new ConflictFailure("账号已变化，请刷新后重试。");
+        case 404 -> throw new NotFoundFailure("找不到 Jira 账号或查看接口，请刷新并检查网关版本。");
+        case 400 -> throw new IllegalArgumentException("无法查看，请检查账号是否已配置 Token。");
+        case 403 -> throw new GatewayFailure(502, "仅支持配置中心通过本机回环地址连接网关查看 Token。");
+        default -> throw new GatewayFailure(502, "暂时无法查看 Token，请稍后重试。");
+      }
+    }
+    JsonNode token = result.path("token");
+    if (!token.isString() || token.asText().isBlank()) throw new GatewayFailure(502, "未获取到 Token。");
+    return mapper.createObjectNode().put("token", token.asText());
   }
 
   public JsonNode options(String id, String project, String issueType, boolean refresh) {

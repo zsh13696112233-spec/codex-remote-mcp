@@ -213,6 +213,10 @@ Jira 统一领取必须开放 `jira_claim_next`；它是平台 MCP 工具，不�
 
 Sidecar 启动时先确认 `8082` 已监听，再向中央登记上线，之后每 5 秒心跳。中央 `/internal/v1` 提供心跳、工作流/步骤上下文、原子准备派发、步骤状态同步和最多 64 项的事件批量上报。Bearer Token 唯一映射到一个启用的 `remote_sidecar` 主监督；所有写操作还必须携带 `X-Workflow-Lease`。认证失败、越权、未找到和租约冲突分别返回 `401`、`403`、`404`、`409`。事件使用工作流内幂等键，网络重试不会重复写入。
 
+中央网关在后台线程认证每次请求，按机器编号和完整登记配置复用解析结果。每次仍从中央库读取当前登记并核对启用状态，重新读取凭据，不缓存令牌或认证结论。停用、删除、凭据引用变更和令牌轮换在下一次请求时生效。
+
+远程事件在写入事务内复核租约，每个步骤只校验一次，同一工作流、步骤和执行轮次只查询一次执行版本。匹配结果仅在本批内复用，迟到事件仍按原轮次归属。此项和认证优化只需重启中央网关，无需迁移数据或更新远程 Sidecar。
+
 中央在取得 SQLite 写锁并核对实例身份后记录心跳时间，从该时刻计算租约有效期。步骤收尾时，若中央已确认该实例失去此工作流的租约，Sidecar 结束该步骤的后台状态同步。
 
 机器令牌可以通过 `sidecar.token_env` 间接引用环境变量，也可以用 `sidecar.token_file` 指向绝对文件。两者严格二选一；文件必须是 UTF-8 单行且不超过 8 KiB。Sidecar 每次请求重新读取令牌以支持轮换。机器令牌不能复用 app-server 的连接令牌，响应不会回传令牌；机器管理接口展示人工登记的 IP 和端口，监控页面仍隐藏机器连接信息。
@@ -439,7 +443,9 @@ SQLite 自动增量增加可空 `jira_pool_items.people_json`。可选 `people` 
 
 ### 中央 Jira 账号管理
 
-`GET/POST /jira-accounts` 列表／新增，`GET/PUT/DELETE /jira-accounts/{id}` 查看／编辑／删除，`POST /jira-accounts/{id}/test` 检测；列表支持 `groupId`。编辑与检测提交 `version`，删除以查询参数提交 `version`；过期版本返回 409。输入字段为 `groupId/name/server/token/enabled`，公开投影额外提供只读的 `executorAlias` 及 `identity/username/testStatus/testedAt/testMessage/version/tokenConfigured`，永不返回 Token。
+`GET/POST /jira-accounts` 列表／新增，`GET/PUT/DELETE /jira-accounts/{id}` 查看／编辑／删除，`POST /jira-accounts/{id}/test` 检测；列表支持 `groupId`。编辑与检测提交 `version`，删除以查询参数提交 `version`；过期版本返回 409。输入字段为 `groupId/name/server/token/enabled`，公开投影额外提供只读的 `executorAlias` 及 `identity/username/testStatus/testedAt/testMessage/version/tokenConfigured`，以上接口均不返回 Token。
+
+仅本机配置中心可使用专用接口 `POST /jira-accounts/{id}/reveal-token`，提交当前账号版本（如 `{"version": 3}`），成功只返回 `{"token": "…"}` 并禁止缓存。要求回环来源和本机 Host、专用请求头 `X-Jira-Token-View: 1`，拒绝带 Origin、Forwarded 或 X-Forwarded-For 的请求（403）。账号不存在或已删除返回 404，版本不符返回 409。此限制依赖本机进程可信，专用请求头不提供身份认证。不要通过反向代理转发此接口。
 
 中央 SQLite `jira_accounts` 保存明文 Bearer Token，不增加加密配置。新增默认未检测；同组名称唯一。保存后 Token 留空保留原值；替换 Token 必须先验证为同一实际身份，失败保留旧值。改分组、服务或实际身份须新建账号。停用账号阻止新采集及未创建运行的派发，已创建运行使用冻结身份及原执行机别名；改名或同身份替换 Token 不改写快照。账号逻辑删除时清除 Token；待派发来源、未结束或停止待核实运行仍引用时拒绝删除。Java 额外保护有效 SOP 和尚未提交到网关的运行；分组删除也检查账号记录。
 
@@ -448,6 +454,10 @@ SQLite 自动增量增加可空 `jira_pool_items.people_json`。可选 `people` 
 账号检测从同一次 `/myself` 响应分别保存稳定身份 `identity`（保持 `accountId/key/name` 优先级）及登录名 `username`（仅取 `name`）。检测成功后自动将登录名映射为 `executorAlias`，页面以只读的“执行机 Jira 账号”展示，不接受手填别名；执行机本地 Jira CLI 必须配置同名账号。登录名缺失或超过 128 字符时检测失败，不使用内部身份编号代替。已有 SQLite 账号表自动增量增加可空 `username` 列，原身份和引用不变；旧账号需重新检测完成映射后用于新采集。映射改变后，尚未创建运行的旧采集来源需重新采集；已创建运行和历史重试仍使用原冻结账号。同身份替换 Token 同步更新登录名及映射，检测失败或发现身份变化时保留旧映射。
 
 ### Jira 独立周期采集与派发
+
+网关在后台线程通过 `idx_jira_poll_waiting` 索引查询待采集记录，避免扫描历史轮询记录时阻塞主监督心跳。每轮按批次最早创建时间从早到晚取最多 10 批，没有批次编号的旧请求各自算一批。
+
+同步采集范围时，网关在同一写事务中核对等待中、采集中以及仍有待领取工单的已完成采集。网关初始化时为已有数据库自动补建 `idx_jira_poll_collecting` 和 `idx_jira_pending_request` 两个部分索引。同步时按待领取工单的请求编号查找对应批次，避免持有写锁遍历历史采集记录而延误心跳续期。
 
 8091 每 30 秒通过 `POST /jira-polling` 同步启用任务的采集范围，正文为 `{"tasks":[{"taskDefinitionId":"UUID","groupId":"UUID","name":"任务名称","jira":{"connectionId":"UUID","jql":"查询条件"}}]}`。范围来自未删除且启用的任务及其 SOP，必须为分组调度并绑定中央账号，不要求配置 SOP 定时规则。网关按同组中央账号每分钟采集一次。一个账号有多个 SOP 时，将其结构化领取条件用 OR 组合后分页查询，用项目、状态、处理角色、工单类型的编号或名称归属到 SOP。同一 SOP 的多个任务共享结果；工单同时匹配不同 SOP 时，该单暂缓派发，采集记录列出冲突编号。历史原生 JQL 仍由 Jira 判断。每个领取范围最多 1000 项，全部分页完成才发布。上一轮未结束时不叠加。采集记录默认每个账号批次一行。只读 `GET /jira-collections?kind=poll&groupId=&sopId=&page=1&pageSize=10` 按发起时间倒序分页，`sopResults` 给出每个 SOP 的匹配工单数、结果和原因；同一 SOP 的任务共享查询时只计一次。指定 SOP 后每轮仅显示该 SOP 的结果。旧任务采集保留原记录。切换 `kind=dispatch` 可查定时、手动和钉钉派发请求使用的采集结果，两类记录独立计数、分页。账号不可用时本轮明确失败，下个采集周期重新检查。
 
@@ -512,7 +522,9 @@ SQLite 自动增量增加可空 `jira_pool_items.people_json`。可选 `people` 
 
 升级先发布中央网关及本机 MCP／远程 Sidecar 共享执行代码，再发布配置中心（Flyway V49）并刷新页面。配置中心沿用归属同步任务，按批发送冻结快照中的 SOP 并独立记录同步标记，可断点续接；历史采集身份不从当前任务倒推。升级不修改 Jira、账号、业务 SOP 或运行快照，不重发历史通知。
 
-工单池的总数、分页和项目汇总共用本次查询筛出的工单。中央网关升级后首次启动会在现有 SQLite 库中自动建立采集历史翻页和最近成功采集查询所需的索引，建索引时间随采集历史数量增长。
+工单池的总数、分页和项目汇总共用本次查询筛出的工单。列表查询只在当前 SQLite 连接上使用内存临时存储，按工单合并状态和采集时间后分页，再读取页面所需的人员、Jira 详情和运行结果，减少自动刷新产生的临时文件写入。此优化只需重启中央网关生效，无需迁移数据。
+
+中央网关升级后首次启动会在现有 SQLite 库中自动建立采集历史翻页和最近成功采集查询所需的索引，建索引时间随采集历史数量增长。
 
 ### 工单池类型与优先级
 

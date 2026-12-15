@@ -3,7 +3,7 @@ const $=s=>document.querySelector(s);
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const uid=()=>`node-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,8)}`;
 const DEFAULT_EXPECTED_OUTPUT="完成本步骤，并返回清晰、完整且可验证的结果。";
-const MODELS=["gpt-6.1-sol","gpt-6-astra","gpt-6.2-sol","gpt-6.2-astra"];
+const MODELS=["gpt-6.1-sol","gpt-6-astra","gpt-6.2-sol","gpt-6.2-astra","gpt-6.3-astra"];
 function modelOptionsHtml(value) {
   const previous=value&&!MODELS.includes(value)?`<option value="${esc(value)}" selected disabled>${esc(value)}（已停用，请重新选择）</option>`:'';
   return previous+MODELS.map(m=>`<option value="${m}" ${value===m?'selected':''}>${m}</option>`).join('');
@@ -748,8 +748,8 @@ $("#content").addEventListener("change",async e=>{
     sopJiraEditor=null;renderSopWorkspace();
     if(state.sop.draft.jiraEnabled)await openSopJiraEditor();
     return
-  }if(sf==="groupId"||sf==="advanceMode"){renderSopWorkspace();return}syncDirtyUi();return}
-  const nf=e.target.dataset.nodeField,step=selectedStep();if(nf&&step){updateField(e.target,step,nf);if(nf==="permissionProfile")step.writeEnabled=step.permissionProfile!=="read_only";if(nf==="agentId"&&!agentPermissionProfiles(step.agentId).includes(step.permissionProfile)){step.permissionProfile="read_only";step.writeEnabled=false;renderSopWorkspace();return}syncDirtyUi()}
+  }if(sf==="groupId"||sf==="advanceMode"||sf==="defaultStepModel"){renderSopWorkspace();return}syncDirtyUi();return}
+  const nf=e.target.dataset.nodeField,step=selectedStep();if(nf&&step){updateField(e.target,step,nf);if(nf==="modelOverride"){renderSopWorkspace();return}if(nf==="permissionProfile")step.writeEnabled=step.permissionProfile!=="read_only";if(nf==="agentId"&&!agentPermissionProfiles(step.agentId).includes(step.permissionProfile)){step.permissionProfile="read_only";step.writeEnabled=false;renderSopWorkspace();return}syncDirtyUi()}
 });
 $("#content").addEventListener("dragstart",e=>{
   const role=e.target.closest("[data-drag-role]"),node=e.target.closest("[data-node-id]");
@@ -909,7 +909,11 @@ function effortControlHtml(step=null) {
   const d=state.sop.draft;if(!d)return '';
   const steps=step?[step]:d.steps;
   const value=(step?step.reasoningEffortOverride:d.defaultStepReasoningEffort)||'';
-  if(d.dispatchMode==='group')return `<label>${step?'思考强度':'步骤默认思考强度'}<select ${step?'data-node-field="reasoningEffortOverride"':'data-sop-field="defaultStepReasoningEffort"'}><option value="">${step?'继承流程设置':'使用执行服务默认值'}</option>${Object.keys(EFFORT_LABELS).map(x=>`<option value="${x}" ${x===value?'selected':''}>${EFFORT_LABELS[x]}</option>`).join('')}</select><small>分配时核对模型和思考强度，只有满足全部步骤要求的执行机才会接收任务。</small></label>`;
+  if(d.dispatchMode==='group'){
+    const model=step?.modelOverride||d.defaultStepModel;
+    const hint=model==='gpt-6.3-astra'?'建议使用执行服务默认值或“无”。若流程设置了其他思考强度，可在使用 gpt-6.3-astra 的步骤单独选择“无”，避免因强度不匹配而排队。':'分配时核对模型和思考强度，只有满足全部步骤要求的执行机才会接收任务。';
+    return `<label>${step?'思考强度':'步骤默认思考强度'}<select ${step?'data-node-field="reasoningEffortOverride"':'data-sop-field="defaultStepReasoningEffort"'}><option value="">${step?'继承流程设置':'使用执行服务默认值'}</option>${Object.keys(EFFORT_LABELS).map(x=>`<option value="${x}" ${x===value?'selected':''}>${EFFORT_LABELS[x]}</option>`).join('')}</select><small>${hint}</small></label>`;
+  }
   const values=new Set(steps.flatMap(effortOptionsFor));
   const missing=steps.some(x=>!x.agentId), loading=steps.some(x=>x.agentId&&(!effortCatalogs.has(x.agentId)||effortCatalogs.get(x.agentId).loading));
   const errors=steps.some(x=>effortCatalogs.get(x.agentId)?.error);

@@ -21,7 +21,7 @@ import tools.jackson.databind.node.ObjectNode;
 public class ConfigService {
 
   private static final Set<String> SUPPORTED_MODELS =
-      Set.of("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra");
+      Set.of("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra");
   private static final Set<String> EXECUTOR_TYPES = Set.of("local", "remote");
   private static final Set<String> ADVANCE_MODES = Set.of("automatic", "semi_automatic");
   private static final String JIRA_VALUE_PATTERN =

@@ -153,3 +153,56 @@ test('typing, clearing and Enter never request the backend or change the current
   assert.equal(submitted.personId,'second');
   assert.equal(Object.hasOwn(submitted,'keyword'),false);
 });
+
+function tokenFixture(hostname='127.0.0.1'){
+  const h=fixture(),events={},button={},output={hidden:true,value:''},error={},fields={
+    groupId:{value:'group'},name:{value:'account'},server:{value:'https://jira.test'},token:{value:''},enabled:{checked:true}
+  };
+  const controls={'[data-view-token]':button,'[data-saved-token]':output,'[data-account-error]':error,'[type=submit]':{}};
+  const form={isConnected:true,querySelector:key=>controls[key],elements:{namedItem:key=>fields[key]}};
+  const dialog={querySelector:()=>form,querySelectorAll:()=>[],addEventListener:(key,fn)=>events[key]=fn,
+    showModal(){this.open=true},close(){this.open=false;events.close?.();this.onclose()}};
+  Object.assign(h.context,{location:{hostname},groupOptions:()=>'', $:()=>dialog,
+    setTimeout:(fn,ms)=>{assert.equal(ms,30000);events.timeout=fn},clearTimeout:()=>{}});
+  h.context.document.addEventListener=(key,fn)=>events[key]=fn;
+  h.context.document.removeEventListener=key=>delete events[key];
+  h.run("editJiraAccount({id:'one',version:3,groupId:'group',tokenConfigured:true})");
+  return {...h,events,button,output,fields,form,dialog,error};
+}
+test('only local edit offers explicit viewing, and saving never reuses viewed token',async()=>{
+  assert.doesNotMatch(tokenFixture('example.org').dialog.innerHTML,/data-view-token/);
+  const h=tokenFixture(),calls=[];
+  assert.match(h.dialog.innerHTML,/data-view-token/);
+  h.context.api=async(path,options)=>{
+    if(!options)return {accounts:[]};
+    calls.push([path,options.method,JSON.parse(options.body)]);
+    return {token:'fixture-secret'};
+  };
+  await h.button.onclick();
+  assert.deepEqual(calls,[['/api/jira-accounts/one/reveal-token','POST',{version:3}]]);
+  assert.equal(h.output.value,'fixture-secret');assert.equal(h.output.hidden,false);
+  assert.equal(h.fields.token.value,'');
+  h.events.timeout();assert.equal(h.output.value,'');assert.equal(h.output.hidden,true);
+  await h.button.onclick();await h.button.onclick();assert.equal(h.output.value,'');
+  await h.button.onclick();await h.form.onsubmit({preventDefault(){}});
+  assert.equal(calls.at(-1)[1],'PUT');assert.equal(calls.at(-1)[2].token,'');
+  assert.equal(h.output.value,'');assert.equal(h.events.visibilitychange,undefined);
+});
+test('late responses after closing or switching tabs stay hidden and repeated clicks do not retry',async()=>{
+  for(const action of ['close','switch']){
+    const h=tokenFixture();let finish,count=0;
+    h.context.api=()=>new Promise(resolve=>{count++;finish=resolve});
+    const pending=h.button.onclick();await h.button.onclick();assert.equal(count,1);
+    if(action==='close')h.dialog.close();
+    else{h.context.document.hidden=true;h.events.visibilitychange()}
+    finish({token:'fixture-secret'});await pending;
+    assert.equal(h.output.value,'');assert.equal(h.output.hidden,true);
+  }
+});
+test('view failure leaves replacement input unchanged and allows retry',async()=>{
+  const h=tokenFixture();h.fields.token.value='new-value';
+  h.context.api=async()=>{throw Error('账号已变化')};
+  await h.button.onclick();
+  assert.equal(h.error.textContent,'账号已变化');assert.equal(h.button.disabled,false);
+  assert.equal(h.fields.token.value,'new-value');assert.equal(h.output.value,'');
+});

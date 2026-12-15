@@ -77,6 +77,15 @@ def version(row, value):
         raise AccountConflict('账号已被其他操作修改，请刷新后重试。')
 
 
+def reveal_token(store, identifier, expected):
+    with store._connect() as db:
+        row = get(db, identifier)
+        version(row, expected)
+        if not row['token']:
+            raise ValueError('该账号未配置 Token。')
+        return {'token': row['token']}
+
+
 def text_field(body, key, limit):
     value = body.get(key)
     if not isinstance(value, str) or not value.strip() or len(value) > limit or any(ord(c) < 32 for c in value):

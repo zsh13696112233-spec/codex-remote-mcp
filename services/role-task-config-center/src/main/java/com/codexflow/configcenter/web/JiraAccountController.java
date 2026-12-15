@@ -1,6 +1,11 @@
 package com.codexflow.configcenter.web;
 
 import com.codexflow.configcenter.domain.JiraAccountService;
+import jakarta.servlet.http.HttpServletRequest;
+import java.util.Map;
+import java.util.Set;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import tools.jackson.databind.JsonNode;
 
@@ -31,6 +36,22 @@ public class JiraAccountController {
   @PostMapping("/{id}/test")
   public JsonNode test(@PathVariable String id, @RequestBody JsonNode body) {
     return accounts.test(id, body);
+  }
+
+  @PostMapping(value = "/{id}/reveal-token", consumes = "application/json")
+  public ResponseEntity<?> revealToken(
+      @PathVariable String id, @RequestBody JsonNode body, HttpServletRequest request) {
+    String origin = request.getScheme() + "://" + request.getHeader("Host");
+    if (!Set.of("127.0.0.1", "::1", "0:0:0:0:0:0:0:1").contains(request.getRemoteAddr())
+        || !Set.of("127.0.0.1", "localhost", "[::1]", "::1").contains(request.getServerName())
+        || !origin.equals(request.getHeader("Origin"))
+        || request.getHeader("Forwarded") != null
+        || request.getHeader("X-Forwarded-For") != null)
+      return ResponseEntity.status(403)
+          .body(Map.of("error", "请在配置中心本机通过 localhost 或回环地址查看 Token。"));
+    return ResponseEntity.ok()
+        .cacheControl(CacheControl.noStore())
+        .body(accounts.revealToken(id, body));
   }
 
   @GetMapping("/{id}/options")

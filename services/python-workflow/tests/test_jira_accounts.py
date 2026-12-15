@@ -57,6 +57,40 @@ class AccountsTests(unittest.TestCase):
             self.assertIsNone(db.execute('SELECT token FROM jira_accounts').fetchone()[0])
         self.assertNotEqual(self.create()['id'], row['id'])
 
+    def test_reveal_requires_local_client_version_and_live_account(self):
+        from types import SimpleNamespace
+        from starlette.applications import Starlette
+        from starlette.testclient import TestClient
+        from jira_routes import jira_routes
+        # 路由首次加载网关模块时也必须使用临时数据库。
+        config = patch('workflow_service_config._load', return_value={'workflow_db': str(self.store.path)})
+        config.start()
+        self.addCleanup(config.stop)
+        app = Starlette(routes=jira_routes())
+        app.state.gateway = SimpleNamespace(store=self.store)
+        row = self.create()
+        path = '/jira-accounts/' + row['id']
+        view = path + '/reveal-token'
+        body = {'version': row['version']}
+        headers = {'X-Jira-Token-View': '1'}
+        with TestClient(app, base_url='http://127.0.0.1', client=('192.0.2.10', 5000)) as remote:
+            self.assertEqual(remote.post(view, headers=headers, json=body).status_code, 403)
+        with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 5000)) as client:
+            for extra in ({}, {**headers, 'Origin': 'http://localhost'},
+                          {**headers, 'Host': 'example.org'}, {**headers, 'X-Forwarded-For': '192.0.2.1'}):
+                self.assertEqual(client.post(view, headers=extra, json=body).status_code, 403)
+            self.assertEqual(client.get(view).status_code, 405)
+            response = client.post(view, headers=headers, json=body)
+            self.assertEqual(response.json(), {'token': 'fixture-secret'})
+            self.assertEqual(response.headers['cache-control'], 'no-store')
+            self.assertNotIn('fixture-secret', client.get(path).text)
+            self.assertNotIn('fixture-secret', client.get('/jira-accounts').text)
+            stale = client.post(view, headers=headers, json={'version': 0})
+            self.assertEqual(stale.status_code, 409)
+            self.assertNotIn('fixture-secret', stale.text)
+            accounts.delete(self.store, row['id'], row['version'])
+            self.assertEqual(client.post(view, headers=headers, json=body).status_code, 404)
+
     def test_token_replacement_requires_same_identity_and_keeps_old_on_failure(self):
         row = self.passed()
         body = {**self.body, 'version': row['version'], 'token': 'replacement-secret'}

@@ -91,6 +91,7 @@ def jira_routes():
             Route('/jira-accounts/{account_id}/collection-status', jira_collection_status, methods=['GET']),
             Route('/jira-accounts/{account_id}/options', jira_account_options, methods=['GET']),
             Route('/jira-accounts/{account_id}/test', jira_accounts, methods=['POST']),
+            Route('/jira-accounts/{account_id}/reveal-token', reveal_jira_token, methods=['POST']),
             Route('/jira-collections', jira_collection_records, methods=['GET']),
             Route('/jira-collections', jira_collection, methods=['POST']),
             Route('/jira-collections/{request_id}', jira_collection, methods=['GET', 'DELETE']),
@@ -176,6 +177,26 @@ async def jira_run_detail(request):
         if result is None:
             return JSONResponse({'error': '未找到 Jira 运行记录。'}, status_code=404)
         return JSONResponse(result)
+    except (ValueError, RuntimeError) as error:
+        return _internal_error_response(error)
+
+
+async def reveal_jira_token(request):
+    from jira_accounts import reveal_token
+    from workflow_gateway import _database_call, _internal_error_response
+    # 仅接受本机配置中心的专用请求，浏览器不能直接访问。
+    if (not request.client or request.client.host not in ('127.0.0.1', '::1')
+            or request.url.hostname not in ('127.0.0.1', '::1', 'localhost')
+            or any(key in request.headers for key in ('origin', 'forwarded', 'x-forwarded-for'))
+            or request.headers.get('x-jira-token-view') != '1'):
+        return JSONResponse({'error': '仅允许本机配置中心查看 Token。'}, status_code=403)
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError('请求体必须是对象。')
+        result = await _database_call(reveal_token, request.app.state.gateway.store,
+                                      request.path_params['account_id'], body.get('version'))
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
     except (ValueError, RuntimeError) as error:
         return _internal_error_response(error)
 

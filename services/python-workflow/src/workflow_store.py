@@ -3957,13 +3957,17 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
 
     def event_attempt(self, workflow_id: str, node_id: str, turn_id: str) -> int | None:
         with self._connect() as connection:
-            row = connection.execute(
-                "SELECT attempt_count AS number FROM workflow_nodes WHERE workflow_id=? AND node_id=? AND turn_id=? "
-                "UNION ALL SELECT attempt_number AS number FROM workflow_node_attempts "
-                "WHERE workflow_id=? AND node_id=? AND turn_id=? LIMIT 1",
-                (workflow_id, node_id, turn_id, workflow_id, node_id, turn_id),
-            ).fetchone()
-            return int(row["number"]) if row else None
+            return self._event_attempt(connection, workflow_id, node_id, turn_id)
+
+    @staticmethod
+    def _event_attempt(connection: sqlite3.Connection, workflow_id: str, node_id: str, turn_id: str) -> int | None:
+        row = connection.execute(
+            "SELECT attempt_count AS number FROM workflow_nodes WHERE workflow_id=? AND node_id=? AND turn_id=? "
+            "UNION ALL SELECT attempt_number AS number FROM workflow_node_attempts "
+            "WHERE workflow_id=? AND node_id=? AND turn_id=? LIMIT 1",
+            (workflow_id, node_id, turn_id, workflow_id, node_id, turn_id),
+        ).fetchone()
+        return int(row["number"]) if row else None
 
     def add_events(
         self,
@@ -3980,24 +3984,24 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 workflow_ids = {str(event["workflow_id"]) for event in events}
                 if len(workflow_ids) != 1:
                     raise ValueError("Sidecar 事件批次只能属于一个工作流。")
+                workflow_id = next(iter(workflow_ids))
                 self._validate_sidecar_access_with_connection(
                     connection,
                     sidecar_supervisor_id,
-                    next(iter(workflow_ids)),
+                    workflow_id,
                     lease_token=lease_token,
                     require_lease=True,
                 )
-                for event in events:
-                    node_id = event.get("node_id")
-                    if node_id is None:
-                        continue
+                for node_id in dict.fromkeys(str(e["node_id"]) for e in events if e.get("node_id") is not None):
                     node = connection.execute(
                         "SELECT 1 FROM workflow_nodes "
                         "WHERE workflow_id = ? AND node_id = ?",
-                        (str(event["workflow_id"]), str(node_id)),
+                        (workflow_id, node_id),
                     ).fetchone()
                     if node is None:
                         raise ValueError(f"找不到节点：{node_id}")
+            # 同一事务中轮次归属不变，未匹配也只查一次；下一批重新确认。
+            attempts: dict[tuple[str, str, str], int | None] = {}
             return [
                 self._add_event_with_connection(
                     connection,
@@ -4012,6 +4016,8 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                         if event.get("external_event_id")
                         else None
                     ),
+                    sidecar_turn_id=event.get("turn_id") if sidecar_supervisor_id is not None else None,
+                    attempts=attempts,
                 )
                 for event in events
             ]
@@ -4026,25 +4032,24 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
         payload: dict[str, Any],
         created_at: str,
         external_event_id: str | None = None,
+        *,
+        sidecar_turn_id: str | None = None,
+        attempts: dict[tuple[str, str, str], int | None] | None = None,
     ) -> int:
-        if node_id and event_type.startswith("appserver."):
-            # 轮次匹配后才附加版本，避免迟到事件被归到返工的新尝试。
+        turn_id = sidecar_turn_id
+        if turn_id is None and node_id and event_type.startswith("appserver."):
             message = payload.get("message")
             params = message.get("params") if isinstance(message, dict) else None
             turn_id = params.get("turnId") if isinstance(params, dict) else None
-            row = connection.execute(
-                "SELECT attempt_count,turn_id FROM workflow_nodes WHERE workflow_id=? AND node_id=?",
-                (workflow_id, node_id),
-            ).fetchone()
-            if row and turn_id and row["turn_id"] == turn_id:
-                payload = {**payload, "attemptNumber": int(row["attempt_count"] or 0)}
-            elif turn_id:
-                historic = connection.execute(
-                    "SELECT attempt_number FROM workflow_node_attempts WHERE workflow_id=? AND node_id=? AND turn_id=?",
-                    (workflow_id, node_id, turn_id),
-                ).fetchone()
-                if historic:
-                    payload = {**payload, "attemptNumber": int(historic["attempt_number"])}
+        if node_id and isinstance(turn_id, str) and turn_id:
+            # 轮次匹配后才附加版本，避免迟到事件被归到返工的新尝试。
+            key = (workflow_id, node_id, turn_id)
+            if attempts is None:
+                attempts = {}
+            if key not in attempts:
+                attempts[key] = WorkflowStore._event_attempt(connection, *key)
+            if attempts[key] is not None:
+                payload = {**payload, "attemptNumber": attempts[key]}
         encoded = json.dumps(payload, ensure_ascii=False, default=str)
         if len(encoded) > EVENT_PAYLOAD_LIMIT:
             compact: dict[str, Any] = {"truncated": True}

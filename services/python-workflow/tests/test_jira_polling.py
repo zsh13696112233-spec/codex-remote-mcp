@@ -151,6 +151,39 @@ class PollingTests(unittest.TestCase):
         self.assertEqual(collection(self.store, second)['state'], 'cancelled')
         self.assertEqual(board(self.store)['items'][0]['state'], 'cancelled')
 
+    def test_scope_sync_skips_inactive_history_under_write_lock(self):
+        from contextlib import contextmanager
+
+        ready = self.sync()
+        self.collect(ready, ('TEST-1', 'TEST-2'))
+        dispatch = self.dispatch()['requestId']
+        self.due()
+        waiting = self.sync()
+        connect = self.store._connect
+        with connect() as db:
+            db.executemany("""INSERT INTO jira_collections(
+                request_id,task_id,group_id,name,source,config_json,state,created_at)
+                VALUES(?,'old','group','旧任务','poll','{}','ready','2020-01-01')""",
+                [(f'history-{i}',) for i in range(5000)])
+
+        # 用 SQLite 指令计数识别历史扫描，不依赖测试机器的磁盘速度。
+        scans = []
+
+        @contextmanager
+        def measured_connect():
+            with connect() as db:
+                db.set_progress_handler(lambda: scans.append(1), 10000)
+                yield db
+
+        with patch.object(self.store, '_connect', measured_connect):
+            sync_polling(self.store, {'tasks': []})
+        self.assertEqual(len(scans), 0)
+        self.assertEqual(collection(self.store, waiting)['state'], 'cancelled')
+        self.assertEqual(collection(self.store, ready)['state'], 'cancelled')
+        self.assertEqual(collection(self.store, ready)['pending'], 0)
+        self.assertEqual(collection(self.store, dispatch)['state'], 'waiting')
+        self.assertEqual(collection(self.store, 'history-0')['state'], 'ready')
+
     def test_same_account_query_shares_completed_scan_between_tasks(self):
         other = {**self.task, 'taskDefinitionId': str(uuid.uuid4()), 'name': '另一个任务'}
         self.sync([self.task, other])
@@ -265,6 +298,47 @@ class PollingTests(unittest.TestCase):
         self.assertEqual(records(group=str(uuid.uuid4()))['total'], 0)
         with self.assertRaises(ValueError):
             records(kind='unknown')
+
+    def test_tick_queries_waiting_index_off_event_loop(self):
+        import asyncio
+        import threading
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from jira_pool import tick
+
+        connect = self.store._connect
+        loop_thread = threading.get_ident()
+        statements = []
+
+        @contextmanager
+        def traced_connect():
+            with connect() as db:
+                db.set_trace_callback(lambda sql: statements.append((threading.get_ident(), sql)))
+                yield db
+
+        with patch.object(self.store, '_connect', traced_connect), patch('jira_issue_details.backfill'):
+            asyncio.run(tick(SimpleNamespace(store=self.store)))
+        thread, query = next(item for item in statements if 'jira_collections' in item[1])
+        self.assertNotEqual(thread, loop_thread)
+        with connect() as db:
+            plan = db.execute('EXPLAIN QUERY PLAN ' + query).fetchall()
+        self.assertTrue(any('idx_jira_poll_waiting' in row['detail'] for row in plan))
+
+    def test_tick_collects_oldest_ten_batches_including_legacy_requests(self):
+        import asyncio
+        from types import SimpleNamespace
+        from jira_pool import tick
+
+        with self.store._connect() as db:
+            db.executemany("""INSERT INTO jira_collections(
+                request_id,task_id,group_id,name,source,config_json,state,created_at,poll_batch_id)
+                VALUES(?,'task','group','任务','poll','{}','waiting',?,?)""",
+                [('b', '2026-01-01', 'batch'), ('a', '2026-01-12', 'batch')] +
+                [(f'old-{day}', f'2026-01-{day:02}', None) for day in range(11, 1, -1)])
+        with patch('jira_pool.collect') as collect, patch('jira_issue_details.backfill'):
+            asyncio.run(tick(SimpleNamespace(store=self.store)))
+        self.assertEqual([call.args[1] for call in collect.await_args_list],
+                         ['a'] + [f'old-{day}' for day in range(2, 11)])
 
     def test_interrupted_batch_is_closed_before_next_account_poll(self):
         import asyncio

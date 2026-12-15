@@ -23,16 +23,55 @@ function jiraAccountCard(a){
     <div class="role-card-footer"><div class="actions"><div class="jira-account-primary-actions"><button data-jira-account-edit="${esc(a.id)}">编辑账号</button><button class="jira-account-reminder" data-jira-reminder="${esc(a.id)}">缺任务提醒</button></div><div class="jira-account-secondary-actions"><button data-jira-account-test="${esc(a.id)}">检测连接</button><button data-jira-account-toggle="${esc(a.id)}">${a.enabled?'停用':'启用'}</button><button class="role-delete" data-jira-account-delete="${esc(a.id)}">删除</button></div></div></div>
   </article>`;
 }
+function bindSavedJiraToken(dialog,form,account){
+  const button=form.querySelector('[data-view-token]'),output=form.querySelector('[data-saved-token]');
+  const error=form.querySelector('[data-account-error]');
+  let timer,version=0;
+  function hide(){
+    version++;
+    clearTimeout(timer);
+    output.value='';output.hidden=true;
+    button.disabled=false;button.textContent='查看已保存的 Token';
+  }
+  function onVisibility(){if(document.hidden)hide()}
+  document.addEventListener('visibilitychange',onVisibility);
+  dialog.addEventListener('close',()=>{
+    document.removeEventListener('visibilitychange',onVisibility);
+    hide();
+  },{once:true});
+  button.onclick=async()=>{
+    if(button.disabled)return;
+    if(!output.hidden){hide();return}
+    const current=++version;
+    button.disabled=true;button.textContent='正在读取…';error.textContent='';
+    try{
+      const result=await api(`/api/jira-accounts/${account.id}/reveal-token`,{method:'POST',cache:'no-store',body:JSON.stringify({version:account.version})});
+      if(current!==version||!dialog.open||!form.isConnected)return;
+      if(!result.token)throw Error('未获取到已保存的 Token。');
+      output.value=result.token;output.hidden=false;
+      button.textContent='隐藏 Token（30 秒后自动隐藏）';
+      timer=setTimeout(hide,30000);
+    }catch(e){
+      if(current!==version||!dialog.open||!form.isConnected)return;
+      hide();error.textContent=e.message;
+    }finally{if(current===version)button.disabled=false}
+  };
+  return hide;
+}
 function editJiraAccount(account){
   let dialog=$('#jiraAccountDialog');
   if(!dialog){dialog=document.createElement('dialog');dialog.id='jiraAccountDialog';dialog.setAttribute('aria-labelledby','jiraAccountTitle');document.body.append(dialog)}
-  dialog.innerHTML=`<form><button type="button" class="dialog-close" data-account-close aria-label="关闭账号配置" title="关闭">×</button><h2 id="jiraAccountTitle">${account?'编辑':'新增'} Jira 账号</h2><label>分组<select name="groupId" required ${account?'disabled':''}>${groupOptions(account?.groupId||concreteGroup())}</select></label><label>自定义名称<input name="name" maxlength="100" required value="${esc(account?.name||'')}"></label><label>Jira 地址<input name="server" type="url" maxlength="1000" required ${account?'readonly':''} value="${esc(account?.server||'')}"></label><label>Bearer Token<input name="token" type="password" autocomplete="new-password" maxlength="8192" ${account?'':'required'} placeholder="${account?'留空保留已保存的 Token':'请输入 Token'}"></label><label>执行机 Jira 账号<input readonly aria-readonly="true" value="${esc(account?.executorAlias||'')}" placeholder="检测后自动使用登录账号名"><small>执行机本地 Jira 配置需使用同名账号。</small></label><label class="check"><input name="enabled" type="checkbox" ${account?.enabled!==false?'checked':''}>启用</label><p role="alert" data-account-error></p><footer><button type="button" data-account-close>取消</button><button type="submit" class="primary">保存</button></footer></form>`;
+  const canView=account?.tokenConfigured&&['127.0.0.1','localhost','[::1]'].includes(location.hostname);
+  const viewer=canView?'<button type="button" data-view-token>查看已保存的 Token</button><textarea data-saved-token aria-label="已保存的 Token" rows="3" style="width:100%;margin-top:8px" readonly hidden autocomplete="off" spellcheck="false"></textarea>':'';
+  dialog.innerHTML=`<form><button type="button" class="dialog-close" data-account-close aria-label="关闭账号配置" title="关闭">×</button><h2 id="jiraAccountTitle">${account?'编辑':'新增'} Jira 账号</h2><label>分组<select name="groupId" required ${account?'disabled':''}>${groupOptions(account?.groupId||concreteGroup())}</select></label><label>自定义名称<input name="name" maxlength="100" required value="${esc(account?.name||'')}"></label><label>Jira 地址<input name="server" type="url" maxlength="1000" required ${account?'readonly':''} value="${esc(account?.server||'')}"></label>${viewer}<label>${account?'替换 Bearer Token':'Bearer Token'}<input name="token" type="password" autocomplete="new-password" maxlength="8192" ${account?'':'required'} placeholder="${account?'留空保留已保存的 Token':'请输入 Token'}"></label><label>执行机 Jira 账号<input readonly aria-readonly="true" value="${esc(account?.executorAlias||'')}" placeholder="检测后自动使用登录账号名"><small>执行机本地 Jira 配置需使用同名账号。</small></label><label class="check"><input name="enabled" type="checkbox" ${account?.enabled!==false?'checked':''}>启用</label><p role="alert" data-account-error></p><footer><button type="button" data-account-close>取消</button><button type="submit" class="primary">保存</button></footer></form>`;
   const form=dialog.querySelector('form');
+  const hideToken=canView?bindSavedJiraToken(dialog,form,account):null;
   dialog.querySelectorAll('[data-account-close]').forEach(button=>button.onclick=()=>dialog.close());
   dialog.onclose=()=>{dialog.innerHTML=''};
   form.onsubmit=async event=>{
     event.preventDefault();
     const button=form.querySelector('[type=submit]');if(button.disabled)return;button.disabled=true;
+    hideToken?.();
     const field=name=>form.elements.namedItem(name);
     const body={groupId:field('groupId').value,name:field('name').value.trim(),server:field('server').value.trim(),token:field('token').value,enabled:field('enabled').checked,...(account?{version:account.version}:{})};
     try{await api('/api/jira-accounts'+(account?'/'+account.id:''),{method:account?'PUT':'POST',body:JSON.stringify(body)});field('token').value='';dialog.close();await renderJiraAccounts()}

@@ -62,6 +62,35 @@ class PoolTests(unittest.TestCase):
             actual = board(self.store, page=2, limit=1, include_collections=False)
         self.assertEqual(actual, {**expected, 'collections': [], 'collectionPagination': {}})
 
+    def test_board_page_keeps_independent_status_title_people_and_details(self):
+        sop, other = str(uuid.uuid4()), str(uuid.uuid4())
+        first = self.batch(['TEST-1', 'TEST-2'])
+        second = self.batch(['TEST-1'])
+        third = self.batch(['TEST-1'])
+        with self.store._connect() as db:
+            for request, scope, title, finished, collected, details in [
+                (first, sop, '旧标题', '2026-01-01', '2026-01-03', {'priority': 'P1'}),
+                (second, sop, '新标题', '2026-01-02', '2026-01-02', {}),
+                (third, other, '另一流程', '2026-01-02', '2026-01-04', {'jiraStatus': {'name': '验收'}}),
+            ]:
+                db.execute('UPDATE jira_collections SET sop_id=?,finished_at=? WHERE request_id=?',
+                           (scope, finished, request))
+                db.execute("""UPDATE jira_pool_items SET title=?,people_json=?,details_json=?,details_checked_at=?
+                    WHERE request_id=? AND issue_key='TEST-1'""",
+                    (title, json.dumps({'collectedAt': collected}), json.dumps(details), finished, request))
+            db.execute("UPDATE jira_pool_items SET state='consumed' WHERE request_id<>?", (first,))
+
+        page = board(self.store, page=2, limit=1, include_collections=False)
+        item = page['items'][0]
+        self.assertEqual((page['total'], item['issue_key'], item['request_id']), (2, 'TEST-1', first))
+        self.assertEqual((item['title'], item['people']['collectedAt'], item['priority']),
+                         ('另一流程', '2026-01-04', 'P1'))
+        scoped = board(self.store, sop_id=sop, task='新标题', page=1, limit=1)
+        item = scoped['items'][0]
+        self.assertEqual((scoped['total'], item['request_id'], item['title']), (1, first, '新标题'))
+        self.assertEqual((item['people']['collectedAt'], item['jiraStatus']['name']), ('2026-01-03', '验收'))
+        self.assertEqual((item['queued_at'], item['collected_at']), ('2026-01-01', '2026-01-02'))
+
     def test_project_executor_counts_follow_matching_source_groups_across_pages(self):
         other_group, other_sop = str(uuid.uuid4()), str(uuid.uuid4())
         self.batch(['TEST-1', 'TEST-2'])
