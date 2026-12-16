@@ -2319,25 +2319,27 @@ def create_app(
         recovery_started_at = time.monotonic()
         with store._connect() as connection:
             connection.execute("UPDATE document_chat_messages SET state='uncertain',error='服务已重启，请核对原执行情况；未自动重发。' WHERE state='running'")
-        await skills.start()
-        try:
-            await mcps.start()
-            await gateway.start()
-            now = time.monotonic()
-            STARTUP_LOGGER.info("网关启动完成，运行恢复耗时 %.3f 秒，累计 %.3f 秒。",
-                                now - recovery_started_at, now - started_at)
-            yield
-        finally:
-            await mcps.stop()
-            await skills.stop()
-            for task in list(getattr(gateway, '_document_chat_tasks', set())):
-                task.cancel()
-            await asyncio.gather(*getattr(gateway, '_document_chat_tasks', set()), return_exceptions=True)
-            await gateway.stop()
+            # 立即提交恢复事务，保留空闲连接到事件写入器关闭，避免每次短连接结束都回写并重建 WAL。
+            connection.commit()
+            await skills.start()
             try:
-                await gateway.event_batcher.close()
-            except Exception:
-                LOGGER.exception("关闭监控事件批量写入器失败。")
+                await mcps.start()
+                await gateway.start()
+                now = time.monotonic()
+                STARTUP_LOGGER.info("网关启动完成，运行恢复耗时 %.3f 秒，累计 %.3f 秒。",
+                                    now - recovery_started_at, now - started_at)
+                yield
+            finally:
+                await mcps.stop()
+                await skills.stop()
+                for task in list(getattr(gateway, '_document_chat_tasks', set())):
+                    task.cancel()
+                await asyncio.gather(*getattr(gateway, '_document_chat_tasks', set()), return_exceptions=True)
+                await gateway.stop()
+                try:
+                    await gateway.event_batcher.close()
+                except Exception:
+                    LOGGER.exception("关闭监控事件批量写入器失败。")
 
     app = Starlette(
         routes=[
