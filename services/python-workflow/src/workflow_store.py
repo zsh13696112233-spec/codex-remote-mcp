@@ -1594,6 +1594,15 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             ).fetchone()
             if workflow is None:
                 raise ValueError(f"找不到工作流：{workflow_id}")
+            jira_context = json.loads(workflow["jira_context_json"]) if workflow["jira_context_json"] else None
+            if jira_context and not monitor:
+                # 仅使用本轮领取的同一工单地址，不从步骤正文或当前账号配置推断。
+                claimed = connection.execute(
+                    "SELECT server_key, issue_key FROM workflow_jira_runs WHERE workflow_id=? AND issue_key=?",
+                    (workflow_id, jira_context["issueKey"]),
+                ).fetchone()
+                if claimed and claimed["server_key"]:
+                    jira_context["issueUrl"] = f"{claimed['server_key']}/browse/{claimed['issue_key']}"
             from workflow_allocation import snapshot as allocation_snapshot
             from workflow_resources import snapshot as resource_snapshot
             allocation = allocation_snapshot(connection, workflow_id)
@@ -1721,7 +1730,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             "status": workflow["status"],
             "termination": json.loads(workflow["termination_json"]) if workflow["termination_json"] else None,
             "notificationRecipient": json.loads(workflow["notification_recipient_json"]) if workflow["notification_recipient_json"] else None,
-            "jiraContext": json.loads(workflow["jira_context_json"]) if workflow["jira_context_json"] else None,
+            "jiraContext": jira_context,
             "failurePolicy": workflow["failure_policy"],
             "advanceMode": workflow["advance_mode"],
             "pendingAdvance": self._advance_gate_snapshot(pending_advance_row),

@@ -106,7 +106,7 @@ function openJiraDetails(id) {
   resetJiraPage('historyExecutions');resetJiraPage('receipts');jiraDetailId=id;dialog.showModal();updateJiraDetails();dialog.querySelector('[data-jira-detail-body]').scrollTop=0;
 }
 let jiraView = typeof location !== 'undefined' && ['pool','statistics','sopStats','developers','collections','history'].includes(new URL(location.href).searchParams.get('jiraView')) ? new URL(location.href).searchParams.get('jiraView') : 'pool';
-let poolFilters = {project:'',task:'',state:'',sopId:''};
+let poolFilters = {project:'',task:'',state:'',sopId:'',range:'',start:'',end:''};
 let poolSopInitialized = false;
 function jiraCenterHtml() {
   return `<section class="jira-workspace">
@@ -127,6 +127,7 @@ function jiraCenterHtml() {
         <label>项目 / 工单编号<input id="poolProject" type="search" maxlength="160" placeholder="如 DEMO、DEMO-123 或 123"></label>
         <label>SOP 流程<select id="poolSop"><option value="">全部 SOP</option></select></label><label>任务名称 / 工单标题<input id="poolTask" type="search" maxlength="160" placeholder="输入名称或标题关键词"></label>
         <label>工单状态<select id="poolState"><option value="">全部状态</option><option value="pending">待分配</option><option value="reserved">启动中</option><option value="running">执行中</option><option value="completed">已完成</option><option value="failed">失败</option><option value="invalid">已不符合条件</option></select></label>
+        ${typeof jiraDateFields==='function'?jiraDateFields('pool','poolCustomDates','最近采集日期',poolFilters.range,poolFilters.start,poolFilters.end):''}
         <div class="actions"><button id="poolFilter" class="primary" type="submit">查询</button><button id="poolReset" type="button">重置</button></div>
       </form>
       <section class="jira-pool-summary" aria-label="当前筛选工单摘要">
@@ -163,7 +164,14 @@ function showJiraView(view) {
   jiraView=view;
   const panels={pool:'jiraPool',collections:'jiraCollections',history:'jiraHistoryPanel'};
   const stats=['statistics','sopStats','developers'].includes(view);
-  if(typeof loadJiraStatistics === 'function'){$('#jiraStatistics').hidden=!stats;$('#jiraStatsDetails')?.close();saveJiraStatsUrl();if(stats)$('#jiraStatsBody').innerHTML=''}
+  if(typeof loadJiraStatistics === 'function'){
+    $('#jiraStatistics').hidden=!stats;
+    const dates=$('#jiraStatsDates');
+    dates.hidden=dates.disabled=view==='developers';
+    $('#jiraStatsDetails')?.close();
+    saveJiraStatsUrl();
+    if(stats)$('#jiraStatsBody').innerHTML='';
+  }
   for(const [name,id] of Object.entries(panels))$('#'+id).hidden=name!==view;
   document.querySelectorAll('[data-jira-view]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.jiraView===view)));
   $('#poolNotice').hidden=view!=='pool';
@@ -200,7 +208,7 @@ async function renderJiraRuns() {
   jiraPageGroup=groupState.selected;
   $('#jiraDetails')?.close();jiraDetailId=null;
   jiraItems=[];jiraLoaded=false;
-  poolLoaded=false;poolSopInitialized=false;poolFilters={project:'',task:'',state:'',sopId:''};
+  poolLoaded=false;poolSopInitialized=false;poolFilters={project:'',task:'',state:'',sopId:'',range:'',start:'',end:''};
   const saved=new URL(location.href).searchParams;
   if(!changed)for(const key of Object.keys(poolFilters))poolFilters[key]=saved.get('jiraPool_'+key)||'';
   poolSopInitialized=!changed&&saved.has('jiraPoolInitialized');
@@ -223,9 +231,39 @@ async function renderJiraRuns() {
   bindJiraRecords(saved,changed);
   $('#jiraRefresh').onclick=refreshJiraView;
   $('#jiraHistorySop').onchange=()=>{resetJiraPage('history');$('#jiraDetails')?.close();jiraDetailId=null;saveJiraListFilters();loadJiraRuns()};
-  $('#poolFilters').onsubmit=event=>{event.preventDefault();poolSopInitialized=true;poolFilters={project:$('#poolProject').value.trim(),task:$('#poolTask').value.trim(),state:$('#poolState').value,sopId:$('#poolSop').value};loadJiraPool(null)};
+  const poolDates = $('#poolDates'), start = $('#poolStart'), end = $('#poolEnd');
+  function selectPoolRange(range) {
+    poolDates.dataset.range = range;
+    for (const button of poolDates.querySelectorAll('button'))
+      button.setAttribute('aria-pressed', String(button.dataset.range === range));
+    $('#poolCustomDates').hidden = start.disabled = end.disabled = range !== 'custom';
+    end.setCustomValidity('');
+  }
+  selectPoolRange(poolFilters.range);
+  poolDates.onclick = event => {
+    const button = event.target.closest('button[data-range]');
+    if (!button) return;
+    selectPoolRange(button.dataset.range);
+    if (button.dataset.range === 'custom') start.focus();
+    else $('#poolFilters').requestSubmit();
+  };
+  start.oninput = end.oninput = () => end.setCustomValidity('');
+  $('#poolFilters').onsubmit = event => {
+    event.preventDefault();
+    const range = poolDates.dataset.range;
+    if (range === 'custom' && start.value > end.value) {
+      end.setCustomValidity('结束日期不能早于开始日期。');
+      end.reportValidity();
+      return;
+    }
+    poolSopInitialized = true;
+    poolFilters = {project:$('#poolProject').value.trim(),task:$('#poolTask').value.trim(),
+      state:$('#poolState').value,sopId:$('#poolSop').value,range,
+      start:range==='custom'?start.value:'',end:range==='custom'?end.value:''};
+    loadJiraPool(null);
+  };
   $('#poolSop').onchange=()=>{poolSopInitialized=true;poolFilters={...poolFilters,sopId:$('#poolSop').value};loadJiraPool(null)};
-  $('#poolReset').onclick=()=>{poolSopInitialized=true;$('#poolFilters').reset();poolFilters={project:'',task:'',state:'',sopId:''};loadJiraPool(null)};
+  $('#poolReset').onclick=()=>{poolSopInitialized=true;$('#poolFilters').reset();start.value=end.value='';selectPoolRange('');poolFilters={project:'',task:'',state:'',sopId:'',range:'',start:'',end:''};loadJiraPool(null)};
   $('#poolItems').onclick=event=>{const button=event.target.closest('[data-pool-executions]');if(button)openJiraPoolExecution(button.dataset.poolExecutions)};
   $('#jiraRows').onclick=event=>{const button=event.target.closest('[data-jira-details]');if(button)openJiraDetails(button.dataset.jiraDetails)};
   await loadActiveJiraView();
@@ -485,7 +523,9 @@ async function loadJiraPool(before=undefined,{background=false}={}) {
   const current=()=>request===poolRequest&&jiraView===view&&state.page==='jira'&&group===groupState.selected&&panel===$('#jiraPool');
   poolLoading=true;
   try {
-    const result=await api('/api/jira-pool?'+new URLSearchParams({groupId:group,...poolFilters,autoSelectSop:!poolSopInitialized,...jiraPageParams('pool'),includeCollections:false}));
+    const {range,start,end,...filters}=poolFilters;
+    const dates=range?jiraRangeDates(range,start,end):{};
+    const result=await api('/api/jira-pool?'+new URLSearchParams({groupId:group,...filters,...dates,autoSelectSop:!poolSopInitialized,...jiraPageParams('pool'),includeCollections:false}));
     if(!current())return false;
     if(poolFilters.sopId&&!(result.sops||[]).some(s=>s.sopId===poolFilters.sopId)) {
       poolFilters={...poolFilters,sopId:''};poolSopInitialized=true;

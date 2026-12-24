@@ -207,6 +207,11 @@ LOCAL_ACCOUNT = r"""  $config=Get-Content -LiteralPath (Join-Path $env:USERPROFI
 LAUNCHER = PROCESS_ENVIRONMENT + r"""$JiraArgs=@($args)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+if ($JiraArgs.Count -eq 1 -and $JiraArgs[0] -in @('--help','-h')) {
+  Write-Output '本轮 Jira 入口仅处理已领取工单，固定使用本轮账号。命令组：issue、attachment、field、user、api。'
+  Write-Output '查看工单用 issue get <工单编号>。查询变更历史或评论渲染内容等扩展信息，用 api get --help 查看只读查询用法。'
+  exit 0
+}
 try {
 """ + LOCAL_ACCOUNT + r"""  foreach ($arg in $JiraArgs) {
     if ($arg -match '^--(token|username|password|user|base-url)(=|$)') { throw 'auth override' }

@@ -1,11 +1,13 @@
 package com.codexflow.configcenter.application;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 import com.codexflow.configcenter.client.GatewayClient;
 import com.codexflow.configcenter.domain.*;
+import java.time.LocalDate;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.node.ObjectNode;
@@ -51,10 +53,31 @@ class JiraPoolServiceTest {
         .get(
             "/jira-pool?groupId=&project=TEST&task=%E4%BB%BB%E5%8A%A1&state=pending&page=2&pageSize=20&collectionPage=3&collectionPageSize=50");
     service.statistics(
-        "", "TEST", "passed", "A&B", null, true, "", new JiraPagination(3, 100), true);
+        "", "TEST", "passed", "A&B", null, true, "", new JiraPagination(3, 100), true, null, null);
     verify(gateway)
         .get(
             "/jira-statistics/items?groupId=&project=TEST&category=passed&developer=A%26B&page=3&pageSize=100&bySop=true");
+  }
+
+  @Test
+  void datesApplyToSummaryAndDetailsAndMustBeOrdered() {
+    when(gateway.get(anyString())).thenReturn(node());
+    var start = LocalDate.of(2026, 12, 18);
+    var end = start.plusDays(2);
+    var page = new JiraPagination(null, 50);
+    service.statistics("", "", "", "", null, false, "", page, false, start, end);
+    service.statistics("", "", "", "", null, true, "", page, true, start, end);
+    String query = "?groupId=&project=&category=&developer=";
+    String dates = "&startDate=2026-12-18&endDate=2026-12-20";
+    verify(gateway).get("/jira-statistics" + query + dates);
+    verify(gateway).get("/jira-statistics/items" + query + "&bySop=true" + dates);
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> service.statistics("", "", "", "", null, false, "", page, false, end, start));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> service.statistics("", "", "", "", null, false, "", page, false, null, end));
+    verifyNoMoreInteractions(gateway);
   }
 
   @Test

@@ -2,6 +2,8 @@ package com.codexflow.configcenter.web;
 
 import com.codexflow.configcenter.application.JiraPagination;
 import com.codexflow.configcenter.application.WorkflowRunService;
+import java.time.LocalDate;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -33,6 +35,10 @@ public class JiraRunController {
       @RequestParam(defaultValue = "") String category,
       @RequestParam(defaultValue = "") String developer,
       @RequestParam(defaultValue = "false") boolean bySop,
+      @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+          LocalDate startDate,
+      @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+          LocalDate endDate,
       @RequestParam(required = false) Long before,
       @RequestParam(required = false) Integer page,
       @RequestParam(defaultValue = "10") int pageSize,
@@ -48,7 +54,9 @@ public class JiraRunController {
         request.getRequestURI().endsWith("/items"),
         sopId,
         new JiraPagination(page, pageSize),
-        bySop);
+        bySop,
+        startDate,
+        endDate);
   }
 
   @GetMapping("/api/jira-collections")
@@ -64,6 +72,10 @@ public class JiraRunController {
 
   @GetMapping("/api/jira-pool")
   public JsonNode pool(
+      @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+          LocalDate startDate,
+      @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+          LocalDate endDate,
       @RequestParam(defaultValue = "") String groupId,
       @RequestParam(required = false) Long before,
       @RequestParam(defaultValue = "") String project,
@@ -88,7 +100,9 @@ public class JiraRunController {
         sopId,
         new JiraPagination(page, pageSize),
         includeCollections ? collections : null,
-        autoSelectSop);
+        autoSelectSop,
+        startDate,
+        endDate);
   }
 
   @GetMapping("/api/jira-runs/{workflowId}")

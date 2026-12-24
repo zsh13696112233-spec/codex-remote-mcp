@@ -4,6 +4,7 @@ import com.codexflow.configcenter.client.GatewayClient;
 import com.codexflow.configcenter.domain.ConflictFailure;
 import com.codexflow.configcenter.domain.JiraRequestStore;
 import com.codexflow.configcenter.domain.WorkflowRunStore;
+import java.time.LocalDate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.JsonNode;
@@ -78,6 +79,32 @@ public class JiraPoolService {
       JiraPagination pagination,
       JiraPagination collections,
       boolean autoSelectSop) {
+    return board(
+        group,
+        before,
+        project,
+        task,
+        state,
+        sopId,
+        pagination,
+        collections,
+        autoSelectSop,
+        null,
+        null);
+  }
+
+  public JsonNode board(
+      String group,
+      Long before,
+      String project,
+      String task,
+      String state,
+      String sopId,
+      JiraPagination pagination,
+      JiraPagination collections,
+      boolean autoSelectSop,
+      LocalDate startDate,
+      LocalDate endDate) {
     if (!sopId.isEmpty()) java.util.UUID.fromString(sopId);
     var options = requests.sopOptions(group);
     if (autoSelectSop && !group.isEmpty() && sopId.isEmpty() && options.size() == 1) {
@@ -107,7 +134,8 @@ public class JiraPoolService {
                     + (before == null ? "" : "&before=" + before)
                     + filters
                     + pagination.query(before)
-                    + collectionQuery);
+                    + collectionQuery
+                    + dateQuery(startDate, endDate));
     for (JsonNode item : result.path("items")) {
       if (item.hasNonNull("workflow_id"))
         ((ObjectNode) item).put("monitorUrl", runs.monitorUrl(item.path("workflow_id").asText()));
@@ -172,7 +200,9 @@ public class JiraPoolService {
         items,
         sopId,
         new JiraPagination(null, 50),
-        false);
+        false,
+        null,
+        null);
   }
 
   public JsonNode statistics(
@@ -184,7 +214,9 @@ public class JiraPoolService {
       boolean items,
       String sopId,
       JiraPagination pagination,
-      boolean bySop) {
+      boolean bySop,
+      LocalDate startDate,
+      LocalDate endDate) {
     if (!sopId.isEmpty()) java.util.UUID.fromString(sopId);
     ObjectNode result =
         (ObjectNode)
@@ -202,13 +234,21 @@ public class JiraPoolService {
                     + (sopId.isEmpty() ? "" : "&sopId=" + sopId)
                     + (before == null ? "" : "&before=" + before)
                     + pagination.query(before)
-                    + (bySop ? "&bySop=true" : ""));
+                    + (bySop ? "&bySop=true" : "")
+                    + dateQuery(startDate, endDate));
     for (JsonNode item : result.path("items")) {
       if (item.hasNonNull("workflowId"))
         ((ObjectNode) item).put("monitorUrl", runs.monitorUrl(item.path("workflowId").asText()));
     }
     result.set("sops", requests.sopOptions(group));
     return result;
+  }
+
+  private static String dateQuery(LocalDate startDate, LocalDate endDate) {
+    if ((startDate == null) != (endDate == null)
+        || (startDate != null && startDate.isAfter(endDate)))
+      throw new IllegalArgumentException("请填写有效的开始和结束日期，开始日期不能晚于结束日期。");
+    return (startDate == null ? "" : "&startDate=" + startDate + "&endDate=" + endDate);
   }
 
   private static String encode(String value) {
