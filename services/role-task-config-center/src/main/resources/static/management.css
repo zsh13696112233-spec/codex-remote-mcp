@@ -504,7 +504,35 @@ dialog > .project-profile-card .role-card-footer button { min-width:78px; paddin
 #jiraAccountDialog [data-account-error]:empty { display:none; }
 #jiraAccountDialog [data-account-error] { color:#b42318; font-size:13px; }
 
+#poolFilters { align-items:flex-start; }
+#poolFilters .actions { align-self:flex-start; margin-top:24px; }
+@media(max-width:700px) { #poolFilters .actions { margin-top:0; } }
+
 /* Jira 结果统计独立布局，不继承运行台账的固定列宽。 */
+#jiraStatistics { container-type:inline-size; }
+#jiraStatsFilter:has(#jiraStatsDates:not([hidden])) {
+  display:grid; grid-template-columns:minmax(180px,300px) minmax(120px,180px) 340px max-content;
+  gap:14px 16px; align-items:start;
+}
+#jiraStatsFilter:has(#jiraStatsDates:not([hidden])) label { min-width:0; max-width:none; }
+#jiraStatsFilter label,#jiraStatsDates legend { line-height:16px; }
+#jiraStatsFilter:has(#jiraStatsDates:not([hidden])) .actions { margin-top:24px; }
+:is(#jiraStatsDates,#poolDates) { min-width:0; max-width:100%; padding:0; margin:0; border:0; }
+:is(#jiraStatsDates,#poolDates) legend { color:#737c8e; font-size:12px; font-weight:500; padding:0; margin-bottom:8px; }
+.jira-date-options { display:flex; gap:4px; padding:4px; border-radius:9px; background:#f3f4f9; }
+.jira-date-options button { flex:auto; padding:0 4px; height:32px; border:0; border-radius:6px; font-size:13px; color:#596177; background:transparent; }
+.jira-date-options button:hover { color:var(--p); }
+.jira-date-options button[aria-pressed=true] { color:var(--p); background:white; box-shadow:0 1px 4px #272d481a; font-weight:600; }
+:is(#jiraCustomDates,#poolCustomDates):not([hidden]) { display:flex; align-items:center; gap:10px; margin-top:12px; font-size:13px; color:#737c8e; }
+:is(#jiraCustomDates,#poolCustomDates) input { flex:1; padding:0 8px; }
+@container (max-width:830px) {
+  #jiraStatsFilter:has(#jiraStatsDates:not([hidden])) { grid-template-columns:340px minmax(120px,180px); }
+}
+@container (max-width:490px) {
+  #jiraStatsFilter:has(#jiraStatsDates:not([hidden])) { grid-template-columns:3fr 2fr; gap:14px 10px; }
+  #jiraStatsDates,#jiraStatsFilter:has(#jiraStatsDates:not([hidden])) .actions { grid-column:1/-1; margin-top:0; }
+  .jira-date-options button { padding:0 2px; font-size:12px; }
+}
 #jiraStatistics .jira-stats-note { margin:12px 0; color:#8791a3; font-size:12px; line-height:1.8; }
 #jiraStatistics .jira-stats-updated { margin:12px 0 16px; color:#8791a3; font-size:12px; }
 .jira-stats-metrics { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:16px; margin:0 0 28px; }

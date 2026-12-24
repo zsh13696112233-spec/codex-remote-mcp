@@ -1,8 +1,8 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const code=fs.readFileSync('src/main/resources/static/jira-statistics.js','utf8');
-function fixture(){
+function fixture(href='http://localhost/?page=jira'){
  const nodes=Object.fromEntries(['#jiraStatistics','#jiraStatsBody','#jiraStatsNotice'].map(k=>[k,{innerHTML:'',textContent:''}]));
- const ctx=vm.createContext({URL,URLSearchParams,location:{href:'http://localhost/?page=jira'},history:{replaceState(){}},setInterval(){},state:{page:'jira'},jiraView:'statistics',groupState:{selected:'',items:[]},$:k=>nodes[k],groupName:id=>id,time:v=>v,esc:v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;')});
+ const ctx=vm.createContext({URL,URLSearchParams,location:{href},history:{replaceState(_,title,url){ctx.location.href=url.href}},setInterval(){},state:{page:'jira'},jiraView:'statistics',groupState:{selected:'',items:[]},$:k=>nodes[k],groupName:id=>id,time:v=>v,esc:v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;')});
  vm.runInContext(fs.readFileSync('src/main/resources/static/jira-pagination.js','utf8'),ctx);vm.runInContext(code,ctx);return {ctx,nodes,run:s=>vm.runInContext(s,ctx)};
 }
 const result={summary:{total:2,full:1,limited:1,noSubmission:0,passed:2,blocked:0,other:0},groups:[],developers:[{developer:'<甲>',total:3,full:1,limited:1,noSubmission:0,passed:2,blocked:1}],generatedAt:'now'};
@@ -141,8 +141,7 @@ test('SOP tab lists independent results, configured zero rows and scoped drilldo
  assert.match(html,/data-stat-sop="acceptance" data-stat-category="blocked"[^>]*>1</);
  assert.match(html,/data-stat-sop="empty" data-stat-category=""[^>]*>0</);
  assert.equal(h.run("jiraPage('sopStats').total"),4);
- for(const key of ['#jiraStatsFilter','#jiraStatsReset'])h.nodes[key]={};
- h.run('bindJiraStatistics();showJiraStatItems=filters=>globalThis.clicked=filters');
+ h.run('showJiraStatItems=filters=>globalThis.clicked=filters');
  for(const sop of ['acceptance','']){
    h.nodes['#jiraStatsBody'].onclick({target:{closest:()=>({dataset:{statSop:sop,statCategory:'blocked',statGroup:'team',statDeveloper:''}})}});
    assert.equal(h.ctx.clicked.sopId,sop);assert.equal(h.ctx.clicked.bySop,true);assert.equal(h.ctx.clicked.groupId,'team');
@@ -157,4 +156,76 @@ test('external conditions have a separate developer count and are excluded from 
  const html=h.nodes['#jiraStatsBody'].innerHTML;
  assert.match(html,/data-stat-category="external_condition_limited" data-stat-group="" data-stat-developer="甲">2</);
  assert.match(html,/>87.5%<\/td>/);
+});
+
+test('date shortcuts roll over at Beijing midnight and preserve the selected number of days',()=>{
+ for (const [range,start] of [['1','2027-01-01'],['3','2026-12-30'],['7','2026-12-26']]) {
+   const h=fixture('http://localhost/?jiraRange='+range);
+   assert.equal(h.run("jiraStatsDates(Date.parse('2026-12-31T15:59:59Z')).endDate"),'2026-12-31');
+   const dates=h.run("jiraStatsDates(Date.parse('2026-12-31T16:00:00Z'))");
+   assert.equal(dates.startDate,start);
+   assert.equal(dates.endDate,'2027-01-01');
+ }
+});
+
+test('custom dates survive reload, apply to summary and paged details, and skip developers',async()=>{
+ const h=fixture('http://localhost/?jiraRange=custom&jiraStart=2026-12-18&jiraEnd=2026-12-20&jiraProject=TEST');
+ const requests=[];
+ h.ctx.api=async url=>{
+   requests.push(new URL(url,'http://localhost').searchParams);
+   return {...result,sops:[],sopResults:[],items:[{issueKey:'TEST-1',groupIds:[],finishedAt:'2026-12-17T16:00:00Z'}]};
+ };
+ h.nodes['#jiraStatsDetails']={open:true};
+ for(const k of ['#jiraStatsItems','#jiraStatsCategory','#jiraStatsDetailRefresh'])h.nodes[k]={};
+ for(const view of ['statistics','sopStats','developers']){
+   h.ctx.jiraView=view;
+   await h.run('loadJiraStatistics({background:true})');
+   const dataset={statCategory:'passed',statGroup:'team',statDeveloper:''};
+   if(view==='sopStats')dataset.statSop='repair';
+   await h.nodes['#jiraStatsBody'].onclick({target:{closest:()=>({dataset})}});
+   if(view!=='developers')assert.match(h.nodes['#jiraStatsItems'].innerHTML,/2026\/12\/18/);
+   h.run("jiraPage('statDetails').page=2");
+   await h.nodes['#jiraStatsDetailRefresh'].onclick();
+   assert.equal(requests.at(-1).get('page'),'2');
+   assert.equal(requests.length,3);
+   for(const params of requests.splice(0)){
+     assert.equal(params.get('startDate'),view==='developers'?null:'2026-12-18');
+     assert.equal(params.get('endDate'),view==='developers'?null:'2026-12-20');
+     assert.equal(params.get('project'),'TEST');
+     assert.equal(params.has('bySop'),view==='sopStats');
+   }
+ }
+});
+
+test('date controls validate before committing, reset paging, and leave drafts alone on refresh',async()=>{
+ const {ctx,nodes,run}=fixture();
+ const requests=[];
+ ctx.api=async url=>{requests.push(url);return result};
+ const form=nodes['#jiraStatsFilter']={requestSubmit(){return this.onsubmit({preventDefault(){}})}};
+ const dates=nodes['#jiraStatsDates']={dataset:{},querySelectorAll:()=>[]};
+ const start=nodes['#jiraStatsStart']={focus(){}};
+ const end=nodes['#jiraStatsEnd']={setCustomValidity(message){this.message=message},reportValidity(){}};
+ for(const key of ['#jiraStatsReset','#jiraCustomDates','#jiraStatsProject','#jiraStatsSop'])nodes[key]={value:''};
+ const choose=range=>dates.onclick({target:{closest:()=>({dataset:{range}})}});
+ run("bindJiraStatistics();jiraPage('sopStats').page=3;jiraPage('developers').page=2");
+ choose('3');
+ assert.equal(new URL(ctx.location.href).searchParams.get('jiraRange'),'3');
+ assert.equal(run("jiraPage('sopStats').page"),1);
+ assert.equal(run("jiraPage('developers').page"),2);
+ choose('custom');
+ start.value='2026-12-20';end.value='2026-12-18';
+ form.requestSubmit();
+ assert.match(end.message,/结束日期/);
+ assert.equal(requests.length,1);
+ start.value='2026-12-18';start.oninput();
+ await form.requestSubmit();
+ assert.equal(new URL(ctx.location.href).searchParams.get('jiraStart'),'2026-12-18');
+ end.value='2026-12-21';
+ await run('loadJiraStatistics({background:true})');
+ assert.match(requests.at(-1),/endDate=2026-12-18/);
+ assert.equal(end.value,'2026-12-21');
+ nodes['#jiraStatsReset'].onclick();
+ assert.doesNotMatch(ctx.location.href,/jiraRange|jiraStart|jiraEnd/);
+ assert.doesNotMatch(requests.at(-1),/startDate|endDate/);
+ assert.equal(start.disabled,true);
 });

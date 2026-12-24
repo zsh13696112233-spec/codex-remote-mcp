@@ -514,7 +514,7 @@ def group_overview(db, params, projects, source_filters):
     return {'pending': pending_total, 'groups': groups}
 
 
-def board(store, group_id='', before=None, limit=50, project='', task='', state='', sop_id='', *, page=None, collection_page=None, collection_limit=20, include_collections=True):
+def board(store, group_id='', before=None, limit=50, project='', task='', state='', sop_id='', *, page=None, collection_page=None, collection_limit=20, include_collections=True, start_date=None, end_date=None):
     if sop_id:
         uuid.UUID(sop_id)
     from workflow_monitor import public_text
@@ -585,10 +585,13 @@ def board(store, group_id='', before=None, limit=50, project='', task='', state=
     )
     SELECT b.* FROM board_items b
     WHERE (:state='' OR COALESCE(b.run_status,b.state)=:state)
+        AND (:start IS NULL OR (b.collected_at>=:start AND b.collected_at<:end))
         AND EXISTS (SELECT 1 FROM jira_pool_items p JOIN jira_collections c USING(request_id)
             WHERE p.server_key=b.server_key AND p.issue_key=b.issue_key AND {source_filters})
     '''
-    params = {'group_id': group_id, 'project': project.strip(), 'task': task.strip(),
+    from jira_statistics import finished_bounds
+    start, end = finished_bounds(start_date, end_date)
+    params = {'start': start, 'end': end, 'group_id': group_id, 'project': project.strip(), 'task': task.strip(),
               'sop_id': sop_id, 'state': state, 'before': before, 'limit': limit + 1}
     with store._connect() as db:
         # 仅本次看板连接使用内存排序，避免自动刷新反复写入 SQLite 临时文件。

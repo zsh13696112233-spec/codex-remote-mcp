@@ -161,7 +161,9 @@ def node_instruction(db, workflow_id, spec=None):
         return (fields+extra+"仅使用本轮专属入口访问 Jira，不调用本机 Jira 客户端、不读取本地账号、不另选账号或工单。入口异常时报告阻断。"
             "分类依据（工单数据）："+json.dumps(reason,ensure_ascii=False)+"。本轮固定工单 "+row['issue_key']+"。使用 "+json.dumps(project['launcher'],ensure_ascii=False)+
             " -Action Issue 读取工单；-Action Request -Method GET/POST/PUT/DELETE -Suffix /子路径 -Body JSON "
-            "访问该工单 REST 资源。首步先读取工单，按分类依据复核，调用 -Action Review -Decision confirmed 后才处理。明确失效用 invalid，查询失败用 defer，上报原因并结束本轮。后续步骤沿用已确认的决定。")
+            "访问该工单 REST 资源。首步先读取工单，按分类依据复核，调用 -Action Review -Decision confirmed 后才处理。明确失效用 invalid，查询失败用 defer，上报原因并结束本轮。后续步骤沿用已确认的决定。"
+            "只读核查时，用 -Action Changelog 查看本单变更历史并核对分页和总数，"
+            "用 -Action RenderedComment -CommentId <评论编号> 核实本单评论显示，编号须取自本单。回查不明时不得重复写入。")
     return extra + ("\n【本轮 Jira 任务，优先于角色中自行领取任务的要求】\n"
             f"本轮唯一工单：{row['issue_key']}。所有步骤只处理此工单，不重新搜索或领取其他工单。\n"
             f"通过 PowerShell 调用本轮专属入口 {json.dumps(row['launcher_path'], ensure_ascii=False)}，"
@@ -170,6 +172,11 @@ def node_instruction(db, workflow_id, spec=None):
             "不要自行添加 --user、用户名、密码或令牌，不绕过入口直接调用 jira_cli。"
             "不得读取、打印或更改账号配置，不使用其他已保存账号。"
             "若入口仍要求选择账号，报告平台入口异常，不自行换账号。"
+            "若 issue get --fields 未返回扩展内容，先通过同一入口查看 api get --help，按职责只读查询本单，"
+            "不要因 issue get 不支持 --expand 就判定无法查询。"
+            f"查变更历史用 api get '/rest/api/2/issue/{row['issue_key']}?expand=changelog'，核对分页和总数。"
+            f"核实评论显示用 api get '/rest/api/2/issue/{row['issue_key']}/comment/<评论ID>?expand=renderedBody'，"
+            "将 <评论ID> 换成本单已核实的评论编号。回查不明时不得重复写入。\n"
             "先实际读取工单，再按职责进行具体修改；领取记录不代表 Jira 已被修改。"
             "历史完成的工单只要仍符合查询条件就可能再次领取。"
             "SOP 步骤之间由平台按依赖关系推进，不要求转交 Jira 负责人，不因缺少下一步骤的接收账号而阻断。"

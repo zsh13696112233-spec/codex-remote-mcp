@@ -175,6 +175,26 @@ function poolFixture() {
   const ctx=context({URLSearchParams,state:{page:'jira'},groupState:{selected:'g'},$:id=>elements[id],api:async()=>result});
   return {ctx,elements,result,run:code=>vm.runInContext(code,ctx)};
 }
+test('工单池按采集日期筛选待匹配工单，自动刷新保留条件，缺少日期时不发请求',async()=>{
+  const h=poolFixture(),requests=[];
+  h.run(fs.readFileSync('src/main/resources/static/jira-statistics.js','utf8'));
+  h.ctx.api=async url=>{requests.push(new URL(url,'http://localhost').searchParams);return h.result};
+  h.run("Object.assign(poolFilters,{state:'unmatched',range:'custom',start:'2026-12-18',end:'2026-12-20'})");
+  const html=h.run('jiraCenterHtml()');
+  assert.match(html,/value="unmatched">待匹配/);
+  assert.match(html,/id="poolStart" value="2026-12-18"/);
+  await h.run('loadJiraPool()');
+  await h.run('loadJiraPool(undefined,{background:true})');
+  assert.equal(requests.length,2);
+  for(const params of requests){
+    assert.equal(params.get('state'),'unmatched');
+    assert.equal(params.get('startDate'),'2026-12-18');
+    assert.equal(params.get('endDate'),'2026-12-20');
+  }
+  await h.run("poolFilters.end='';loadJiraPool()");
+  assert.equal(requests.length,2);
+  assert.match(h.elements['#poolNotice'].textContent,/开始日期和结束日期/);
+});
 test('删除仅提交确认时的工单范围，防重复提交并刷新列表和汇总',async()=>{
   const h=poolFixture(),requests=[],messages=[];
   h.result.items=[{id:42,issue_key:'TEST-1',state:'pending',removeScope:{groupId:'g',sopId:'repair'}},

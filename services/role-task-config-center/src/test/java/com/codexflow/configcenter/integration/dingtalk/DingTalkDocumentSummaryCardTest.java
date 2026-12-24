@@ -63,6 +63,30 @@ class DingTalkDocumentSummaryCardTest {
   }
 
   @Test
+  void onlySummaryLinksTheClaimedIssueAndRejectsUnsafeOrMismatchedUrls() {
+    var snapshot = json.createObjectNode().put("status", "completed");
+    var context = snapshot.putObject("jiraContext").put("issueKey", "TEST-1");
+    String url = "https://jira.example.com:8443/team/browse/TEST-1";
+    context.put("issueUrl", url);
+    assertThat(
+            DingTalkDocumentSummaryCard.render(
+                    "wf", snapshot, "结果", "https://monitor.example", "template")
+                .get("statusText"))
+        .isEqualTo("**Jira：[TEST-1](" + url + ") ｜ 开发人：未获取**\n\n已完成");
+    assertThat(DingTalkJiraContext.line(context)).isEqualTo("**Jira：TEST-1 ｜ 开发人：未获取**");
+    for (String invalid :
+        List.of(
+            url + "0",
+            url + "?token=secret",
+            "file:///browse/TEST-1",
+            "https://user@jira.example.com/browse/TEST-1",
+            "https://jira.example.com/)[x](bad url)/browse/TEST-1")) {
+      context.put("issueUrl", invalid);
+      assertThat(DingTalkJiraContext.line(context, true)).isEqualTo("**Jira：TEST-1 ｜ 开发人：未获取**");
+    }
+  }
+
+  @Test
   void jiraIsTheFirstBodyLineWithoutChangingSummaryTitleOrControls() {
     var snapshot = json.createObjectNode().put("name", "zjbug").put("status", "completed");
     var context = snapshot.putObject("jiraContext");

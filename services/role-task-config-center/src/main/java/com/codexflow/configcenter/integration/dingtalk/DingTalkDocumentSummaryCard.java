@@ -57,7 +57,7 @@ final class DingTalkDocumentSummaryCard {
           default -> snapshot.path("termination").isObject() ? "无待处理任务，已结束" : "已完成";
         });
     data.put("summary", notice);
-    String jiraLine = DingTalkJiraContext.line(snapshot.path("jiraContext"));
+    String jiraLine = DingTalkJiraContext.line(snapshot.path("jiraContext"), true);
     if (!jiraLine.isBlank()) data.put("statusText", jiraLine + "\n\n" + data.get("statusText"));
     data.put("documents", documents.toString());
     data.put("hasDocuments", "true");

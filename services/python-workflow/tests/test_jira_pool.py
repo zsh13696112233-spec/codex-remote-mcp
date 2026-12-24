@@ -35,6 +35,17 @@ class PoolTests(unittest.TestCase):
                 db.execute("INSERT INTO jira_pool_items(request_id,server_key,issue_key,title) VALUES(?,'http://jira.test',?,'标题')", (request, key))
         return request
 
+    def test_recent_collection_dates_filter_before_paging(self):
+        first = self.batch(['TEST-1', 'TEST-2'])
+        second = self.batch(['TEST-2', 'TEST-3'])
+        with self.store._connect() as db:
+            db.executemany('UPDATE jira_collections SET finished_at=? WHERE request_id=?',
+                           [('2026-12-17T16:00:00+00:00', first), ('2026-12-18T16:00:00+00:00', second)])
+        day = board(self.store, start_date='2026-12-18', end_date='2026-12-18', page=1, limit=1)
+        self.assertEqual(day['total'], 1)
+        self.assertEqual(day['items'][0]['issue_key'], 'TEST-1')
+        self.assertEqual(board(self.store, page=1)['total'], 3)
+
     def test_numbered_pages_keep_full_totals_and_collections_beyond_fifty(self):
         self.batch([f'TEST-{i}' for i in range(45)])
         for i in range(52):
@@ -984,6 +995,9 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(context['state'],'claimed')
         self.assertEqual(context['account'],'bot')
         self.assertEqual(context['issueKey'],'TEST-1')
+        snapshot = self.store.get_workflow('central')
+        self.assertEqual(snapshot['jiraContext']['issueUrl'], 'http://jira.test/browse/TEST-1')
+        self.assertNotIn('issueUrl', self.store.get_workflow('central', monitor=True)['jiraContext'])
         with self.store._connect() as db:
             context, recipient = db.execute(
                 "SELECT jira_context_json, notification_recipient_json FROM workflows WHERE workflow_id='central'"

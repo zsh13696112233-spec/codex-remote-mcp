@@ -1,10 +1,10 @@
 # 本轮专属入口。身份与地址由平台提供，不接受认证参数。
 param(
-    [Parameter(Mandatory)][ValidateSet('Search','People','Issue','Targets','Submit','Request','Review')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Search','People','Issue','Targets','Submit','Request','Review','Changelog','RenderedComment')][string]$Action,
     [string]$Query, [string]$IssueKey, [int]$StartAt = 0, [string]$File,
     [ValidateSet('GET','POST','PUT','DELETE')][string]$Method = 'GET',
     [ValidateSet('confirmed','invalid','defer')][string]$Decision,
-    [string]$Suffix = '', [string]$Body
+    [string]$Suffix = '', [string]$Body, [string]$CommentId
 )
 $ErrorActionPreference = 'Stop'
 function Get-IssuePeople($issue, $username) {
@@ -74,6 +74,15 @@ try {
             if ($account.collector -or !$account.issueKey) { throw 'scope' }
             if ($Suffix -and $Suffix -notmatch '^(/[a-zA-Z0-9_-]+)+$') { throw 'path' }
             $path = '/rest/api/2/issue/' + $account.issueKey + $Suffix
+            if ($Action -in 'Changelog','RenderedComment') {
+                if ($Method -ne 'GET' -or $Suffix -or $Body -or $IssueKey) { throw 'scope' }
+                if ($Action -eq 'Changelog') {
+                    $path += '?expand=changelog&updateHistory=false'
+                } else {
+                    if ($CommentId -notmatch '\A[1-9][0-9]*\z') { throw 'comment' }
+                    $path += '/comment/' + $CommentId + '?expand=renderedBody'
+                }
+            }
         }
         $argsMap = @{Uri=($account.server+$path);Headers=$headers;MaximumRedirection=0;TimeoutSec=30}
         if ($Action -eq 'Request') {

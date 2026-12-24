@@ -463,6 +463,41 @@ function Invoke-RestMethod($Uri, $Headers, $TimeoutSec, $MaximumRedirection) {
             issue['changelog'] = {'histories': [], 'startAt': 0, 'total': 0}
             self.assertIsNone(lookup()['assignedBy'])
 
+    @unittest.skipUnless(shutil.which('pwsh'), '需要 PowerShell 7 运行执行机工单脚本')
+    def test_business_read_queries_are_limited_to_the_claimed_issue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy(Path(__file__).parents[1] / 'src/project_scripts/jira.ps1', root)
+            account = {'server': 'https://jira.example', 'issueKey': 'A-123', 'collector': False, 'token': 'fixture'}
+            runner = root / 'fixture.ps1'
+            runner.write_text("""
+function Invoke-RestMethod($Uri, $Headers, $TimeoutSec, $MaximumRedirection, $Method='GET') {
+    if ($Method -ne 'GET' -or $MaximumRedirection -ne 0) { throw 'unexpected request' }
+    return $Uri
+}
+$options = Get-Content -Raw -LiteralPath ./options.json | ConvertFrom-Json -AsHashtable
+& ./jira.ps1 @options
+exit $LASTEXITCODE
+""", encoding='utf-8')
+
+            def invoke(action, **options):
+                (root / 'account.json').write_text(json.dumps(account), encoding='utf-8')
+                (root / 'options.json').write_text(json.dumps(dict(Action=action, **options)), encoding='utf-8')
+                return subprocess.run([shutil.which('pwsh'), '-NoProfile', '-NonInteractive', '-File',
+                                       str(runner)], cwd=root, capture_output=True, timeout=20)
+
+            base = 'https://jira.example/rest/api/2/issue/A-123'
+            self.assertEqual(json.loads(invoke('Changelog').stdout), base + '?expand=changelog&updateHistory=false')
+            self.assertEqual(json.loads(invoke('RenderedComment', CommentId='42').stdout),
+                             base + '/comment/42?expand=renderedBody')
+            for action, options in [('RenderedComment', {}), ('RenderedComment', {'CommentId': '42/other'}),
+                                    ('Changelog', {'Method': 'POST'}), ('Changelog', {'Suffix': '/comment'}),
+                                    ('Changelog', {'IssueKey': 'A-124'})]:
+                with self.subTest(action=action, options=options):
+                    self.assertNotEqual(invoke(action, **options).returncode, 0)
+            account['collector'] = True
+            self.assertNotEqual(invoke('Changelog').returncode, 0)
+
     def test_malformed_people_roll_back_the_entire_batch(self):
         for bad in ({'developers': '甲'}, {'assignedBy': True}, {'developers': ['test-secret']},
                     {'assignedBy': 'capability'}, {'assignee': '不等于分配人'}):
@@ -846,7 +881,11 @@ function Invoke-RestMethod($Uri, $Headers, $TimeoutSec, $MaximumRedirection) {
         self.assertEqual(private['intake'], 'http://192.168.9.10:8080/internal/v1/intake/' + workflow)
         self.assertEqual(private['issueKey'], 'A-123')
         with self.store._connect() as db:
-            self.assertIn(self.item['reason'], node_instruction(db, workflow, allocated))
+            instruction = node_instruction(db, workflow, allocated)
+            self.assertIn(self.item['reason'], instruction)
+            self.assertIn('-Action Changelog', instruction)
+            self.assertIn('-Action RenderedComment -CommentId', instruction)
+            self.assertNotIn('api get', instruction)
         self.assertEqual(callback(self.store, workflow, private['capability'], {'decision': 'defer'}), {'decision': 'defer'})
         self.store.finish_workflow(workflow, supervisor_status='failed', response=None, error='网络不可用')
         self.assertIn('worker', self.store.machine_claims())

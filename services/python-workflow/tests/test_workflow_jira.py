@@ -94,6 +94,9 @@ class JiraStoreTests(unittest.TestCase):
         self.assertIn("jira.ps1", node["prompt"])
         self.assertIn("不要自行添加 --user", node["prompt"])
         self.assertIn("不绕过入口直接调用 jira_cli", node["prompt"])
+        self.assertIn("api get --help", node["prompt"])
+        self.assertIn("api get '/rest/api/2/issue/TEST-1?expand=changelog'", node["prompt"])
+        self.assertIn("api get '/rest/api/2/issue/TEST-1/comment/<评论ID>?expand=renderedBody'", node["prompt"])
         self.assertTrue(node["jiraEnabled"])
         self.assertEqual(self.store.get_spec("a")["jira"], self.specs["a"]["jira"])
         self.store.sync_node_job("a", "one", {"status": "completed", "businessResult": outcome("TEST-2")})
@@ -445,10 +448,27 @@ def launcher_probe_script(credentials, arguments, *, read_only=False, account_al
 
 class JiraLauncherTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("pwsh"), "需要真实 PowerShell 7")
+    def test_launcher_help_describes_read_queries_without_calling_cli(self):
+        for flag in ("--help", "-h"):
+            with self.subTest(flag=flag):
+                script = launcher_probe_script({"token": "fixture-token"}, [flag], read_only=True)
+                result = subprocess.run([shutil.which("pwsh"), "-NoProfile", "-NonInteractive",
+                    "-EncodedCommand", base64.b64encode(script.encode("utf-16-le")).decode()],
+                    capture_output=True, timeout=30)
+                output = result.stdout.decode("utf-8-sig")
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("api get --help", output)
+                self.assertNotIn("AUTH_OK", output)
+                self.assertNotIn("fixture-token", output)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "需要真实 PowerShell 7")
     def test_launcher_api_access_preserves_account_and_read_only_restrictions(self):
         query = "/user/assignable/search?issueKey=TEST-1&username=reviewer"
         for read_only, supervisor_read_only in ((False, False), (True, False), (False, True)):
             for arguments, success in (
+                    (["--help", "--user", "other"], False),
+                    (["-h", "api", "post", "/issue/TEST-1/comment"], False),
+                    (["api", "get", "--help"], True),
                     (["api", "get", query], True),
                     (["--output", "json", "api", "get", query], True),
                     (["api", "post", "/issue/TEST-1/comment"], not (read_only or supervisor_read_only)),

@@ -218,6 +218,7 @@ async def jira_pool_board(request):
             page=int(request.query_params['page']) if 'page' in request.query_params else None,
             collection_page=int(request.query_params['collectionPage']) if 'collectionPage' in request.query_params else None,
             collection_limit=int(request.query_params.get('collectionPageSize', '20')),
+            start_date=request.query_params.get('startDate'), end_date=request.query_params.get('endDate'),
             include_collections=include_collections == 'true'))
     except (ValueError, RuntimeError) as error:
         return _internal_error_response(error)
@@ -283,6 +284,7 @@ async def jira_statistics(request):
         return JSONResponse(await _database_call(statistics, request.app.state.gateway.store,
             q.get('groupId', ''), q.get('project', ''), items=request.url.path.endswith('/items'), by_sop=by_sop == 'true',
             sop_id=q.get('sopId', ''), category=q.get('category', ''), developer=q.get('developer', ''),
+            start_date=q.get('startDate'), end_date=q.get('endDate'),
             before=int(q['before']) if 'before' in q else None,
             page=int(q['page']) if 'page' in q else None, limit=int(q.get('pageSize', '50'))))
     except (ValueError, RuntimeError) as error:

@@ -52,6 +52,51 @@ class StatisticsTests(unittest.TestCase):
             db.execute("INSERT INTO workflow_jira_runs VALUES(?,'server','TEST-1')", (wid,))
             db.execute('INSERT INTO jira_execution_history VALUES(?)', (wid,))
 
+    def test_beijing_date_filter_precedes_latest_execution_in_both_views(self):
+        sop = str(uuid.uuid4())
+        self.issue(1)
+        self.issue(2)  # 从未执行，只有全部时间才计入。
+        self.execution('blocked', 'failed', '2026-12-17T16:00:00+00:00', 'blocked')
+        self.execution('passed', 'completed', '2026-12-19T15:59:59.999999+00:00', 'fully_submitted')
+        self.execution('later', 'failed', '2026-12-19T16:00:00+00:00', 'blocked')
+        self.execution('active', 'running', None, None)
+        with self.connect() as db:
+            db.execute("INSERT INTO workflow_sop_context SELECT workflow_id,?,'修复' FROM workflows", (sop,))
+        for end, wid, outcome in [('2026-12-18', 'blocked', 'blocked'), ('2026-12-19', 'passed', 'passed')]:
+            for by_sop in (False, True):
+                filters = dict(project='TEST', by_sop=by_sop, sop_id=sop,
+                               start_date='2026-12-18', end_date=end)
+                result = statistics(self, **filters)
+                counts = result['sopResults'][0] if by_sop else result['summary']
+                self.assertEqual((counts['total'], counts[outcome]), (1, 1))
+                detail = statistics(self, **filters, items=True, category=outcome, page=1)
+                self.assertEqual((detail['total'], detail['items'][0]['workflowId']), (1, wid))
+                self.assertFalse(detail['items'][0]['reprocessing'])
+        empty = dict(start_date='2026-12-17', end_date='2026-12-17')
+        self.assertEqual(statistics(self, **empty)['summary']['total'], 0)
+        self.assertEqual(statistics(self, **empty, by_sop=True)['sopResults'], [])
+        self.assertEqual(statistics(self)['summary']['total'], 2)
+        self.assertEqual(statistics(self, items=True, category='blocked')['items'][0]['workflowId'], 'later')
+
+    def test_removed_issues_only_count_with_a_finished_run_in_the_selected_period(self):
+        self.issue(1)
+        self.issue(2)
+        self.execution('passed', 'completed', '2026-12-17T16:00:00+00:00', 'fully_submitted')
+        with self.connect() as db:
+            db.execute('UPDATE jira_pool_items SET removed=1')
+        for day, expected in [(None, 1), ('2026-12-17', 0), ('2026-12-18', 1), ('2026-12-19', 0)]:
+            with self.subTest(day=day):
+                dates = dict(start_date=day, end_date=day)
+                self.assertEqual(statistics(self, **dates)['summary']['total'], expected)
+                self.assertEqual(statistics(self, items=True, page=1, **dates)['total'], expected)
+
+    def test_date_range_requires_two_ordered_calendar_dates(self):
+        day = '2026-01-01'
+        for start, end in [(None, day), (day, None), (day, '2026-02-30'), ('2026-01-02', day),
+                           ('20260101', day), ('', '')]:
+            with self.subTest(start=start, end=end), self.assertRaisesRegex(ValueError, '日期'):
+                statistics(self, start_date=start, end_date=end)
+
     def test_detail_pages_preserve_summary_and_filter_totals(self):
         for i in range(55):
             self.issue(i)

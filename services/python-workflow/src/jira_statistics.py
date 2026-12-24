@@ -2,6 +2,7 @@
 import json
 import uuid
 from collections import Counter
+from datetime import date, datetime, time, timedelta
 
 from workflow_allocation import decode
 from workflow_jira import execution_result, flow_status
@@ -10,29 +11,46 @@ from workflow_monitor import public_text
 from workflow_store import utc_now
 
 
-def issue_rows(db, group, project, sop_id):
+def finished_bounds(start_date, end_date):
+    if start_date is None and end_date is None:
+        return None, None
+    try:
+        start = date.fromisoformat(start_date)
+        end = date.fromisoformat(end_date)
+        if start.isoformat() != start_date or end.isoformat() != end_date or start > end:
+            raise ValueError
+        # 北京时间自然日转为 UTC 左闭右开区间，保留结束日最后一秒的所有小数位。
+        lower = datetime.combine(start, time.min) - timedelta(hours=8)
+        upper = datetime.combine(end, time.min) + timedelta(hours=16)
+        return lower.isoformat(), upper.isoformat()
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError('请填写有效的开始和结束日期，开始日期不能晚于结束日期。') from None
+
+
+def issue_rows(db, group, project, sop_id, start, end):
     return db.execute('''WITH issues AS (
           SELECT p.server_key,p.issue_key,MIN(p.id) AS id,MIN(p.removed) AS removed
           FROM jira_pool_items p JOIN jira_collections c USING(request_id)
-          WHERE (?='' OR c.group_id=?) AND (?='' OR substr(p.issue_key,1,instr(p.issue_key,'-')-1)=?)
-            AND (?='' OR c.sop_id=? OR EXISTS (SELECT 1 FROM workflow_jira_runs j
-                JOIN workflow_sop_context s USING(workflow_id) WHERE j.server_key=p.server_key AND j.issue_key=p.issue_key AND s.sop_id=?))
+          WHERE (:group='' OR c.group_id=:group) AND (:project='' OR substr(p.issue_key,1,instr(p.issue_key,'-')-1)=:project)
+            AND (:sop='' OR c.sop_id=:sop OR EXISTS (SELECT 1 FROM workflow_jira_runs j
+                JOIN workflow_sop_context s USING(workflow_id) WHERE j.server_key=p.server_key AND j.issue_key=p.issue_key AND s.sop_id=:sop))
           GROUP BY p.server_key,p.issue_key
         ), ended AS (
           SELECT j.server_key,j.issue_key,w.workflow_id,w.finished_at,
             ROW_NUMBER() OVER (PARTITION BY j.server_key,j.issue_key ORDER BY w.finished_at DESC,j.rowid DESC) AS position
           FROM workflow_jira_runs j JOIN workflows w USING(workflow_id)
-          WHERE (?='' OR EXISTS (SELECT 1 FROM workflow_sop_context s WHERE s.workflow_id=w.workflow_id AND s.sop_id=?))
+          WHERE (:sop='' OR EXISTS (SELECT 1 FROM workflow_sop_context s WHERE s.workflow_id=w.workflow_id AND s.sop_id=:sop))
             AND w.status IN ('completed','failed','cancelled')
+            AND (:start IS NULL OR (w.finished_at>=:start AND w.finished_at<:end))
             AND (EXISTS(SELECT 1 FROM jira_execution_history h WHERE h.workflow_id=w.workflow_id)
               OR EXISTS(SELECT 1 FROM workflow_nodes n WHERE n.workflow_id=w.workflow_id AND n.job_id IS NOT NULL))
         ) SELECT i.*,e.workflow_id,e.finished_at FROM issues i LEFT JOIN ended e
           ON e.server_key=i.server_key AND e.issue_key=i.issue_key AND e.position=1
-          WHERE i.removed=0 OR e.workflow_id IS NOT NULL ORDER BY i.id DESC''',
-          (group, group, project, project, sop_id, sop_id, sop_id, sop_id, sop_id)).fetchall()
+          WHERE (:start IS NULL AND i.removed=0) OR e.workflow_id IS NOT NULL ORDER BY i.id DESC''',
+          {'group': group, 'project': project, 'sop': sop_id, 'start': start, 'end': end}).fetchall()
 
 
-def sop_rows(db, group, project, sop_id, items):
+def sop_rows(db, group, project, sop_id, items, start, end):
     # 同一 SOP 的进行中重试只标记处理中，排名优先取最后结束的实际业务执行。
     return db.execute('''WITH runs AS (
         SELECT j.rowid AS run_id,j.server_key,j.issue_key,w.workflow_id,w.status,w.finished_at,
@@ -45,6 +63,7 @@ def sop_rows(db, group, project, sop_id, items):
             AND (:group='' OR a.group_id=:group)
             AND (:project='' OR substr(j.issue_key,1,instr(j.issue_key,'-')-1)=:project)
             AND ((:all_sops AND :sop='') OR COALESCE(s.sop_id,'')=:sop)
+            AND (:start IS NULL OR (w.finished_at>=:start AND w.finished_at<:end))
             AND (w.status NOT IN ('completed','failed','cancelled')
                 OR EXISTS (SELECT 1 FROM jira_execution_history h WHERE h.workflow_id=w.workflow_id)
                 OR EXISTS (SELECT 1 FROM workflow_nodes n WHERE n.workflow_id=w.workflow_id AND n.job_id IS NOT NULL))
@@ -54,7 +73,7 @@ def sop_rows(db, group, project, sop_id, items):
         FROM runs WINDOW issue AS (PARTITION BY server_key,issue_key,sop_id)
     )
     SELECT * FROM ranked WHERE position=1 AND ended=1 ORDER BY id DESC''',
-        {'group': group, 'project': project, 'sop': sop_id, 'all_sops': not items})
+        {'group': group, 'project': project, 'sop': sop_id, 'all_sops': not items, 'start': start, 'end': end})
 
 
 def summarize_sops(db, rows):
@@ -69,9 +88,11 @@ def summarize_sops(db, rows):
     return {'sopResults': list(groups.values()), 'sops': [], 'generatedAt': utc_now()}
 
 
-def statistics(store, group='', project='', *, items=False, category='', developer='', before=None, sop_id='', page=None, limit=50, by_sop=False):
+def statistics(store, group='', project='', *, items=False, category='', developer='', before=None, sop_id='',
+               page=None, limit=50, by_sop=False, start_date=None, end_date=None):
     from jira_pagination import validate_page, page_window
     validate_page(page, limit, before)
+    start, end = finished_bounds(start_date, end_date)
     if sop_id:
         uuid.UUID(sop_id)
     if group:
@@ -83,11 +104,11 @@ def statistics(store, group='', project='', *, items=False, category='', develop
     with store._connect() as db:
         db.execute('BEGIN')
         if by_sop:
-            rows = sop_rows(db, group, project, sop_id, items)
+            rows = sop_rows(db, group, project, sop_id, items, start, end)
             if not items:
                 return summarize_sops(db, rows)
         else:
-            rows = issue_rows(db, group, project, sop_id)
+            rows = issue_rows(db, group, project, sop_id, start, end)
         data = []
         for row in rows:
             if by_sop:
@@ -99,7 +120,7 @@ def statistics(store, group='', project='', *, items=False, category='', develop
                   AND (p.removed=0 OR ? IS NOT NULL)''',
                   (row['server_key'], row['issue_key'], group, group, row['workflow_id'])).fetchall()
                 group_ids = [s[0] for s in sources]
-                active = db.execute('''SELECT 1 FROM workflow_jira_runs j JOIN workflows w USING(workflow_id)
+                active = start is None and db.execute('''SELECT 1 FROM workflow_jira_runs j JOIN workflows w USING(workflow_id)
                   WHERE j.server_key=? AND j.issue_key=? AND w.status NOT IN ('completed','failed','cancelled')
                   AND (?='' OR EXISTS (SELECT 1 FROM workflow_sop_context s WHERE s.workflow_id=w.workflow_id AND s.sop_id=?)) LIMIT 1''', (row['server_key'],row['issue_key'],sop_id,sop_id)).fetchone()
             title = db.execute('SELECT title FROM jira_pool_items WHERE server_key=? AND issue_key=? ORDER BY id DESC LIMIT 1',
