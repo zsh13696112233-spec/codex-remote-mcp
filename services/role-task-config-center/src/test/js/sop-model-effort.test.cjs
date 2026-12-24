@@ -14,11 +14,24 @@ function fixture(){
 }
 test('current models, full labels, legacy selection remains explicit',()=>{
   const f=fixture(),html=f.run('modelOptionsHtml("gpt-6.1-sol")');
-  for(const model of ['gpt-6.1-sol','gpt-6-astra','gpt-6.2-sol','gpt-6.2-astra']){
+  for(const model of ['gpt-6.1-sol','gpt-6-astra','gpt-6.2-sol','gpt-6.2-astra','gpt-6.3-astra']){
     assert.ok(f.run(`modelOptionsHtml("${model}")`).includes(`value="${model}" selected>${model}</option>`));
   }
   assert.doesNotMatch(html,/5\.6|gpt-6-sol/);
   assert.match(f.run('modelOptionsHtml("gpt-5.6-sol")'),/selected disabled>gpt-5.6-sol（已停用，请重新选择）/);
+});
+test('grouped Astra 6.3 guidance follows the effective model without changing effort',()=>{
+  const f=fixture();
+  f.run('Object.assign(state.sop.draft,{dispatchMode:"group",defaultStepModel:"gpt-6.3-astra",defaultStepReasoningEffort:"high"})');
+  const node=()=>f.run('effortControlHtml(state.sop.draft.steps[0])');
+  assert.match(f.run('effortControlHtml()'),/gpt-6\.3-astra/);
+  assert.match(f.run('effortControlHtml()'),/value="high" selected/);
+  assert.match(node(),/单独选择“无”/);
+  f.run('state.sop.draft.steps[0].modelOverride="gpt-6.2-astra"');
+  assert.doesNotMatch(node(),/gpt-6\.3-astra/);
+  f.run('state.sop.draft.defaultStepModel="gpt-6.1-sol";Object.assign(state.sop.draft.steps[0],{modelOverride:"gpt-6.3-astra",reasoningEffortOverride:"none"})');
+  assert.match(node(),/gpt-6\.3-astra/);
+  assert.match(node(),/value="none" selected>无/);
 });
 test('actual capabilities appear with Chinese labels and preserve overrides',async()=>{
   const f=fixture();await f.run('refreshEffortControls()');

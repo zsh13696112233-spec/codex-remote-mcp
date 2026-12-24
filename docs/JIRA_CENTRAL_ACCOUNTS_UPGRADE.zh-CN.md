@@ -1,6 +1,6 @@
-# 中央 Jira 账号与 HTTP 采集升级
+# 中央 Jira 账号与 HTTP 采集升级（历史版本）
 
-本次将采集、预约核验和启动前复核移到中央网关，账号按分组管理。详细接口和凭据规则见 [Python README](../services/python-workflow/README.md#中央-jira-账号管理)，页面和 SOP 规则见[配置中心 README](../services/role-task-config-center/README.md#jira-统一领取与分组台账)。
+> 当前版本已停止按账号自动采集。新部署请使用[项目资料与采集 SOP](../services/role-task-config-center/README.md#使用项目资料配置采集与业务-sop)，升级顺序和已有请求的处理见[采集与派发](../services/python-workflow/README.md#jira-采集与派发)。以下步骤仅用于追溯旧版本。
 
 ## 升级顺序
 
@@ -20,7 +20,7 @@
 
 数据库升级为增量变更。不要用回退代码继续派发新账号格式快照；回退前停止调度并等待运行结束，保留数据库与历史记录。升级操作不授权修改任何实际 Jira 工单。
 
-独立采集更新：8080 与 8091 必须配套升级并重启。启用的 Jira 任务按中央账号每分钟自动采集，不再依赖 SOP 定时规则；定时规则和手动启动只负责派发。网关增量初始化 SQLite 采集字段和索引，配置中心通过 Flyway V54 增加定时等待合并标记。刷新浏览器后，分发中心显示自动采集说明及独立的 SOP 定时运行规则。参见 [独立周期采集说明](../services/python-workflow/README.md#jira-独立周期采集与派发)。
+V54 曾引入独立周期采集和等待合并标记。升级到采集 SOP 后保留历史批次和派发记录。
 
 ## 执行机与历史迁移检查
 

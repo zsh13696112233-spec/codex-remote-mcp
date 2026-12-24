@@ -34,6 +34,18 @@ class TaskDefinitionEntity extends Timestamped {
   @JoinColumn(name = "sop_id")
   SopEntity sop;
 
+  /** 保留旧入口显式指定的来源。自动接单由网关按分组和 SOP 判断，不写回任务。 */
+  @Column(name = "from_issue_pool", nullable = false)
+  boolean fromIssuePool;
+
+  boolean usesIssuePool() {
+    return fromIssuePool || "business".equals(sop.projectMode);
+  }
+
+  boolean consumesIssues() {
+    return usesIssuePool() || sop.jiraJql != null;
+  }
+
   /** 提交任务时附加到目标后的可选补充说明。 */
   @Column(name = "additional_notes", columnDefinition = "LONGTEXT")
   String additionalNotes;

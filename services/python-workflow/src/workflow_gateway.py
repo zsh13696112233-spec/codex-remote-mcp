@@ -12,8 +12,9 @@ import json
 import logging
 import os
 import socket
+import sys
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, ExitStack
 from datetime import datetime
 from workflow_service_config import setting
 from pathlib import Path
@@ -60,6 +61,7 @@ class WorkflowGateway:
     ) -> None:
         self.store = store
         self.orchestrator = orchestrator
+        self.listen_address: tuple[str, int] | None = None
         from agent_registry import AgentRegistry
         self.registry = AgentRegistry(store)
         orchestrator.agent_provider = self.registry.configs
@@ -83,7 +85,6 @@ class WorkflowGateway:
         self._schedule_lock = asyncio.Lock()
         self._machine_probe_task: asyncio.Task[None] | None = None
         self._sidecar_watchdog_task: asyncio.Task[None] | None = None
-        self._jira_pool_task = None
         self._jira_cleanup_task: asyncio.Task[None] | None = None
         self._supervisor_runtime: dict[str, dict[str, Any]] = {}
         self._machine_checks: dict[str, asyncio.Task[dict[str, Any]]] = {}
@@ -145,9 +146,6 @@ class WorkflowGateway:
             self._sidecar_watchdog_task.cancel()
             await asyncio.gather(self._sidecar_watchdog_task, return_exceptions=True)
             self._sidecar_watchdog_task = None
-        if self._jira_pool_task is not None:
-            self._jira_pool_task.cancel()
-            await asyncio.gather(self._jira_pool_task, return_exceptions=True)
         if self._jira_cleanup_task is not None:
             self._jira_cleanup_task.cancel()
             await asyncio.gather(self._jira_cleanup_task, return_exceptions=True)
@@ -239,7 +237,7 @@ class WorkflowGateway:
         )
 
     async def _eligible_group_executors(self, specs=None):
-        from workflow_allocation import matches_selection
+        from workflow_allocation import matches_selection, supports_profile
         from workflow_jira import compatible_agent
         if specs is None:
             specs = await _database_call(self.store.pending_allocation_specs)
@@ -259,7 +257,9 @@ class WorkflowGateway:
                 agent = self.registry.config_from_row(key, row)
                 if not agent.enabled or "executor" not in agent.capabilities:
                     continue
-                if spec.get("jira") and not compatible_agent(agent):
+                if spec.get("projectProfile") and not supports_profile(agent,spec["projectProfile"]):
+                    continue
+                if spec.get("jira") and not spec.get("projectProfile") and not compatible_agent(agent):
                     continue
                 if any(n["permissionProfile"] not in agent.public_dict()["permission_profiles"] for n in spec["nodes"]):
                     continue
@@ -539,13 +539,6 @@ class WorkflowGateway:
         """及时终止心跳过期的远程租约，并停止中央监督任务。"""
         while not self._closing:
             try:
-                if self._jira_pool_task is None or self._jira_pool_task.done():
-                    from jira_pool import tick
-                    previous = self._jira_pool_task
-                    error = previous.exception() if previous and not previous.cancelled() else None
-                    if error:
-                        LOGGER.warning("Jira 采集轮次异常退出，异常类型=%s", type(error).__name__)
-                    self._jira_pool_task = asyncio.create_task(tick(self, interrupted=error is not None))
                 if self._jira_cleanup_task is None or self._jira_cleanup_task.done():
                     self._jira_cleanup_task = asyncio.create_task(self._cleanup_jira_accounts())
                 if time.monotonic() - self._last_resource_check >= 10:
@@ -570,7 +563,7 @@ class WorkflowGateway:
             try:
                 await _database_call(self.store.jira_cleanup_attempted, item["workflow_id"])
                 if item["launcher_path"]:
-                    await cleanup(self.orchestrator, item["executor_id"], item["workflow_id"], item["launcher_path"])
+                    await cleanup(self.orchestrator, item["executor_id"], item["workflow_id"], item["launcher_path"], **({"cwd": item["cwd"]} if item.get("cwd") else {}))
                 await _database_call(self.store.jira_credentials_cleared, item["workflow_id"])
             except asyncio.CancelledError:
                 raise
@@ -589,7 +582,7 @@ class WorkflowGateway:
         if not presented or len(presented) > 8192:
             raise PermissionError("Sidecar 认证失败。")
         matched: list[str] = []
-        for agent in self.orchestrator.load_agents().values():
+        for agent in self.registry.sidecar_configs():
             if agent.orchestration_mode != "remote_sidecar" or not agent.enabled:
                 continue
             try:
@@ -642,7 +635,21 @@ class WorkflowGateway:
         prepared_execution = False
         try:
             from jira_pool import prepare_run
-            await _database_call(prepare_run, self.store, spec)
+            if spec.get("projectProfile"):
+                from project_runtime import prepare, retry_candidate, InvalidCandidate
+                try:
+                    await _database_call(prepare_run, self.store, spec)
+                    await prepare(self, spec)
+                except InvalidCandidate:
+                    await _database_call(retry_candidate,self.store,spec,True)
+                    raise
+                except Exception as error:
+                    await _database_call(retry_candidate,self.store,spec,False)
+                    if isinstance(error,(ValueError,PermissionError)):
+                        raise
+                    raise RuntimeError("项目入口准备失败，请核对目录、账号、连接及所需权限。") from None
+            else:
+                await _database_call(prepare_run, self.store, spec)
             while True:
                 job = None
                 prepared_execution = False
@@ -692,7 +699,7 @@ class WorkflowGateway:
                 prompt = (
                     self._supervisor_prompt(spec)
                     if current_thread_id is None
-                    else self._supervisor_resume_prompt(workflow_id, jira_enabled=bool(spec.get("jira")))
+                    else self._supervisor_resume_prompt(workflow_id, jira_enabled=bool(spec.get("jira") and not spec.get("projectProfile")))
                 )
                 await _database_call(self.store.prepare_supervisor_execution, workflow_id)
                 prepared_execution = True
@@ -960,7 +967,7 @@ class WorkflowGateway:
                 for node in spec["nodes"]
             ],
         }
-        jira_prompt = WorkflowGateway._jira_supervisor_prompt() if spec.get("jira") else ""
+        jira_prompt = WorkflowGateway._jira_supervisor_prompt() if spec.get("jira") and not spec.get("projectProfile") else ""
         return (
             jira_prompt + "你是这个工作流的主监督会话，不要亲自执行任何节点的业务任务。\n"
             "使用 Codex Orchestrator MCP 提供的工具完成本轮适用的领取要求，并使用 dispatch_node、wait_node、"
@@ -1529,7 +1536,16 @@ async def create_workflow(request: Request) -> Response:
     gateway: WorkflowGateway = request.app.state.gateway
     try:
         payload = await request.json()
-        snapshot = await gateway.submit(payload)
+        with ExitStack() as stack:
+            if sys.platform == "darwin":
+                # 本机启动器仅在确认空闲并正常停止期间持有独占锁。并发提交之间不互斥。
+                import fcntl
+                lock = stack.enter_context(Path(str(gateway.store.path) + ".restart.lock").open("a"))
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return _error_response(RuntimeError("网关正在检查重启，暂不能提交工作流。"), 503)
+            snapshot = await gateway.submit(payload)
         return JSONResponse(snapshot, status_code=202)
     except ModelsUnavailable as error:
         return _error_response(error, 503)
@@ -1853,7 +1869,7 @@ async def manage_machines(request: Request) -> Response:
 
 async def internal_group_agents(request: Request) -> Response:
     try:
-        gateway, supervisor_id = _sidecar_identity(request)
+        gateway, supervisor_id = await _sidecar_identity(request)
         rows = await _database_call(gateway.registry.rows)
         allowed = await _database_call(gateway.store.sidecar_agent_ids, supervisor_id,
                                        request.headers.get("X-Workflow-Lease"))
@@ -1877,9 +1893,11 @@ async def internal_group_agents(request: Request) -> Response:
         return _internal_error_response(error)
 
 
-def _sidecar_identity(request: Request) -> tuple[WorkflowGateway, str]:
+async def _sidecar_identity(request: Request) -> tuple[WorkflowGateway, str]:
     gateway: WorkflowGateway = request.app.state.gateway
-    supervisor_id = gateway.authenticate_sidecar(request.headers.get("Authorization"))
+    supervisor_id = await _database_call(
+        gateway.authenticate_sidecar, request.headers.get("Authorization")
+    )
     return gateway, supervisor_id
 
 
@@ -2054,7 +2072,7 @@ def _sanitize_sidecar_event_payload(value: Any, *, parent_key: str = "") -> Any:
 
 async def sidecar_heartbeat(request: Request) -> Response:
     try:
-        gateway, supervisor_id = _sidecar_identity(request)
+        gateway, supervisor_id = await _sidecar_identity(request)
         payload = await request.json()
         if not isinstance(payload, dict):
             raise ValueError("请求体必须是 JSON 对象。")
@@ -2067,7 +2085,7 @@ async def sidecar_heartbeat(request: Request) -> Response:
 
 async def internal_get_workflow(request: Request) -> Response:
     try:
-        gateway, supervisor_id = _sidecar_identity(request)
+        gateway, supervisor_id = await _sidecar_identity(request)
         workflow_id = request.path_params["workflow_id"]
         await _database_call(
             gateway.store.validate_sidecar_access, supervisor_id, workflow_id
@@ -2080,7 +2098,7 @@ async def internal_get_workflow(request: Request) -> Response:
 
 async def internal_get_node(request: Request) -> Response:
     try:
-        gateway, supervisor_id = _sidecar_identity(request)
+        gateway, supervisor_id = await _sidecar_identity(request)
         workflow_id = request.path_params["workflow_id"]
         await _database_call(
             gateway.store.validate_sidecar_access, supervisor_id, workflow_id
@@ -2105,7 +2123,7 @@ def _lease_header(request: Request) -> str:
 async def _validate_internal_write(
     request: Request,
 ) -> tuple[WorkflowGateway, str, str, str]:
-    gateway, supervisor_id = _sidecar_identity(request)
+    gateway, supervisor_id = await _sidecar_identity(request)
     workflow_id = request.path_params["workflow_id"]
     lease_token = _lease_header(request)
     await _database_call(
@@ -2264,16 +2282,12 @@ async def internal_add_events(request: Request) -> Response:
             message = event_payload.get("message")
             params = message.get("params") if isinstance(message, dict) else None
             turn_id = params.get("turnId") if isinstance(params, dict) else None
-            if node_id is not None and isinstance(turn_id, str):
-                attempt_number = await _database_call(
-                    gateway.store.event_attempt, workflow_id, str(node_id), turn_id
-                )
-                if attempt_number is not None:
-                    safe_payload["attemptNumber"] = attempt_number
             events.append(
                 {
                     "workflow_id": workflow_id,
                     "node_id": str(node_id) if node_id is not None else None,
+                    # 仅供本批事务匹配执行版本，不写入已脱敏的事件正文。
+                    "turn_id": turn_id if isinstance(turn_id, str) else None,
                     "source": source,
                     "event_type": event_type,
                     "payload": safe_payload,
@@ -2297,6 +2311,7 @@ def create_app(
     *,
     db_path: Path | str | None = None,
     orchestrator: Orchestrator | None = None,
+    listen_address: tuple[str, int] | None = None,
 ) -> Starlette:
     started_at = _CLI_STARTED_AT if _CLI_STARTED_AT is not None else time.monotonic()
     selected_db_path = Path(
@@ -2307,6 +2322,7 @@ def create_app(
     STARTUP_LOGGER.info("网关运行库初始化耗时 %.3f 秒。", time.monotonic() - database_started_at)
     supervisor_orchestrator = orchestrator or Orchestrator()
     gateway = WorkflowGateway(store, supervisor_orchestrator)
+    gateway.listen_address = listen_address
     from skill_deployment import SkillDeployment
     from skill_routes import skill_routes
     skills = SkillDeployment(gateway)
@@ -2321,25 +2337,27 @@ def create_app(
         recovery_started_at = time.monotonic()
         with store._connect() as connection:
             connection.execute("UPDATE document_chat_messages SET state='uncertain',error='服务已重启，请核对原执行情况；未自动重发。' WHERE state='running'")
-        await skills.start()
-        try:
-            await mcps.start()
-            await gateway.start()
-            now = time.monotonic()
-            STARTUP_LOGGER.info("网关启动完成，运行恢复耗时 %.3f 秒，累计 %.3f 秒。",
-                                now - recovery_started_at, now - started_at)
-            yield
-        finally:
-            await mcps.stop()
-            await skills.stop()
-            for task in list(getattr(gateway, '_document_chat_tasks', set())):
-                task.cancel()
-            await asyncio.gather(*getattr(gateway, '_document_chat_tasks', set()), return_exceptions=True)
-            await gateway.stop()
+            # 立即提交恢复事务，保留空闲连接到事件写入器关闭，避免每次短连接结束都回写并重建 WAL。
+            connection.commit()
+            await skills.start()
             try:
-                await gateway.event_batcher.close()
-            except Exception:
-                LOGGER.exception("关闭监控事件批量写入器失败。")
+                await mcps.start()
+                await gateway.start()
+                now = time.monotonic()
+                STARTUP_LOGGER.info("网关启动完成，运行恢复耗时 %.3f 秒，累计 %.3f 秒。",
+                                    now - recovery_started_at, now - started_at)
+                yield
+            finally:
+                await mcps.stop()
+                await skills.stop()
+                for task in list(getattr(gateway, '_document_chat_tasks', set())):
+                    task.cancel()
+                await asyncio.gather(*getattr(gateway, '_document_chat_tasks', set()), return_exceptions=True)
+                await gateway.stop()
+                try:
+                    await gateway.event_batcher.close()
+                except Exception:
+                    LOGGER.exception("关闭监控事件批量写入器失败。")
 
     app = Starlette(
         routes=[
@@ -2479,7 +2497,7 @@ def main() -> None:
     parser = build_argument_parser()
     args = parser.parse_args()
     config = uvicorn.Config(
-        lambda: create_app(db_path=args.db),
+        lambda: create_app(db_path=args.db, listen_address=listener.getsockname()[:2]),
         factory=True,
         host=args.host,
         port=args.port,

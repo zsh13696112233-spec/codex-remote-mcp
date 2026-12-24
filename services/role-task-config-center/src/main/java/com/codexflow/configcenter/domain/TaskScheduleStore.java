@@ -458,7 +458,7 @@ public class TaskScheduleStore {
       } else if (!submitted.toInstant().isBefore(window.start()) && !"completed".equals(status))
         ready = false;
     }
-    if (task.sop.jiraJql == null
+    if (!task.consumesIssues()
         && (task.activeWorkflowId != null || task.dingtalkActiveWorkflowId != null)) ready = false;
     Instant expiry = now.plusSeconds(150);
     recordClaim(

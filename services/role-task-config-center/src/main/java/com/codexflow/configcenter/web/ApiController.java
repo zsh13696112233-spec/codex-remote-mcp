@@ -138,6 +138,12 @@ public class ApiController {
     return service.createTask(body);
   }
 
+  @PostMapping("/task-definitions/from-issue-pool")
+  @ResponseStatus(HttpStatus.CREATED)
+  public ObjectNode createIssueTask(@Valid @RequestBody TaskDefinitionSaveRequest body) {
+    return service.createTask(body, true);
+  }
+
   /** 根据 ID 更新任务定义。 */
   @PutMapping("/task-definitions/{id}")
   public ObjectNode updateTask(

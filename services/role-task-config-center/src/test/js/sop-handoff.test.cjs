@@ -7,10 +7,7 @@ const source=fs.readFileSync(path.join(__dirname,'../../main/resources/static/ap
 
 test('new and reloaded SOP payloads omit retired handoff selection',()=>{
   const context=vm.createContext({concreteGroup:()=> 'group',suggestedAgents:()=>[],state:{sop:{}}});
-  for(const name of ['blankSop','sopPayload']){
-    const line=source.split('\n').find(line=>line.startsWith(`function ${name}(`));
-    vm.runInContext(line,context);
-  }
+  vm.runInContext(source.slice(source.indexOf('function blankSop('),source.indexOf('function draftFingerprint(')),context);
   const draft=vm.runInContext('blankSop()',context);
   assert.equal(Object.hasOwn(draft,'handoffMode'),false);
   draft.name='共用目录流程';

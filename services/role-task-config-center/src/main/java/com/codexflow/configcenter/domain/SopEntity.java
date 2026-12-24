@@ -14,6 +14,18 @@ import java.util.List;
 @Entity
 @Table(name = "codex_sop_sops")
 class SopEntity extends Timestamped {
+  @Column(name = "project_profile_id", length = 36)
+  String projectProfileId;
+
+  @Column(name = "project_mode", length = 16)
+  String projectMode;
+
+  boolean acceptsIssues() {
+    return "group".equals(dispatchMode)
+        && jiraJql == null
+        && (projectMode == null || "business".equals(projectMode));
+  }
+
   @Column(name = "jira_jql", columnDefinition = "TEXT")
   String jiraJql;
 

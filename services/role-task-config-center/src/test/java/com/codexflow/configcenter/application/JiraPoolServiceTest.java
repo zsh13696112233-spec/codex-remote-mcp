@@ -1,10 +1,12 @@
 package com.codexflow.configcenter.application;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 import com.codexflow.configcenter.client.GatewayClient;
+import com.codexflow.configcenter.client.GatewayFailure;
 import com.codexflow.configcenter.domain.*;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.node.JsonNodeFactory;
@@ -28,6 +30,18 @@ class JiraPoolServiceTest {
     when(gateway.post(eq("/jira-collections"), any()))
         .thenReturn(node().put("state", "ready").put("pending", pending));
     return request;
+  }
+
+  @Test
+  void removeIssueChecksScopeAndReportsOccupiedIssue() {
+    var group = java.util.UUID.randomUUID().toString();
+    var sop = java.util.UUID.randomUUID().toString();
+    assertThrows(IllegalArgumentException.class, () -> service.removeIssue(1, "", sop));
+    verifyNoInteractions(gateway);
+    service.removeIssue(42, group, sop);
+    verify(gateway).delete("/jira-pool/42?groupId=" + group + "&sopId=" + sop);
+    when(gateway.delete(anyString())).thenThrow(new GatewayFailure(409, "internal"));
+    assertThrows(ConflictFailure.class, () -> service.removeIssue(42, group, ""));
   }
 
   @Test
@@ -231,6 +245,48 @@ class JiraPoolServiceTest {
   }
 
   @Test
+  void wakeupSkipsRequestAlreadyAdvancedByScan() {
+    setup(0).put("state", "waiting");
+    try {
+      service.onEnqueued(new JiraRequestStore.Enqueued("r"));
+      service.tick();
+      // 同一个执行线程开始扫描时，前面的唤醒已处理完毕。
+      verify(requests, timeout(3000)).pending();
+      verify(requests).status("r");
+      verifyNoInteractions(gateway);
+    } finally {
+      service.close();
+    }
+  }
+
+  @Test
+  void scanPicksUpRequestWhenWakeupQueueWasFull() {
+    var request = setup(0).put("state", "pending");
+    var release = new java.util.concurrent.CountDownLatch(1);
+    when(requests.status("first"))
+        .thenAnswer(
+            call -> {
+              release.await();
+              return request;
+            });
+    when(requests.status("second")).thenReturn(request);
+    when(requests.pending()).thenReturn(java.util.List.of("r"));
+    try {
+      service.onEnqueued(new JiraRequestStore.Enqueued("first"));
+      service.onEnqueued(new JiraRequestStore.Enqueued("second"));
+      service.onEnqueued(new JiraRequestStore.Enqueued("r"));
+      release.countDown();
+      verify(requests, timeout(3000)).state(eq("second"), eq("empty"), anyString());
+      verify(requests, never()).status("r");
+      service.tick();
+      verify(requests, timeout(3000)).state(eq("r"), eq("empty"), anyString());
+    } finally {
+      release.countDown();
+      service.close();
+    }
+  }
+
+  @Test
   void noIssuesDoesNotCreateRun() {
     setup(0);
     service.advance("r");
@@ -245,6 +301,27 @@ class JiraPoolServiceTest {
     when(gateway.post(eq("/jira-capacity"), any())).thenReturn(node().put("capacity", 0));
     service.advance("r");
     verify(requests).state(eq("r"), eq("waiting"), anyString());
+    verify(requests, never()).reservation(any());
+  }
+
+  @Test
+  void capacityUsesCandidateProfileWithoutMutatingTheQueuedRequest() {
+    var request = setup(1);
+    var spec = (ObjectNode) request.path("spec");
+    spec.putObject("jira").put("source", "sop").putNull("defaultProfileId");
+    var card = node().put("revision", "rev").put("workingDirectory", "D:/client");
+    when(gateway.post(eq("/jira-collections"), any()))
+        .thenReturn(node().put("state", "ready").put("pending", 1).set("projectProfile", card));
+    when(gateway.post(eq("/jira-capacity"), any())).thenReturn(node().put("capacity", 0));
+    service.advance("r");
+    verify(gateway)
+        .post(
+            eq("/jira-capacity"),
+            argThat(
+                value ->
+                    card.equals(value.path("projectProfile"))
+                        && "rev".equals(value.at("/jira/connectionId").asText())));
+    assertEquals(false, spec.has("projectProfile"));
     verify(requests, never()).reservation(any());
   }
 

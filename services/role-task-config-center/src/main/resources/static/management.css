@@ -292,17 +292,27 @@ tr[data-account-record] { cursor:pointer; }
 #recordNotice { color:#b43a32; }
 .jira-pool-table th:nth-child(n),.jira-collection-table th:nth-child(n) { width:auto; }
 .jira-pool-table th:first-child { width:16%; }
-.jira-pool-table th:nth-child(2) { width:7%; }
-.jira-pool-table th:nth-child(3) { width:7%; }
-.jira-pool-table th:nth-child(4) { width:13%; text-align:left; }
-.jira-pool-table th:nth-child(5) { width:9%; }
-.jira-pool-table th:nth-child(6) { width:10%; }
-.jira-pool-table th:nth-child(7) { width:10%; }
-.jira-pool-table th:nth-child(8) { width:9%; }
-.jira-pool-table th:nth-child(9) { width:7%; }
+.jira-pool-table th:nth-child(2),.jira-pool-table th:nth-child(3) { width:7%; }
+.jira-pool-table th:nth-child(4) { width:11%; text-align:left; }
+.jira-pool-table th:nth-child(5),.jira-pool-table th:nth-child(6),
+.jira-pool-table th:nth-child(7),.jira-pool-table th:nth-child(9) { width:8%; }
+.jira-pool-table th:nth-child(8) { width:7%; }
 .jira-pool-table th:nth-child(10) { width:6%; }
-.jira-pool-table th:last-child { width:6%; }
-.jira-pool-table .jira-issue-title { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; line-height:1.65; margin-top:4px; }
+.jira-pool-table th:nth-child(11),.jira-pool-table th:nth-child(12) { width:5%; }
+.jira-pool-table th:last-child { width:4%; }
+.jira-pool-table .jira-profile-link { padding:0; border:0; background:none; color:var(--p); font:inherit; white-space:normal; overflow-wrap:anywhere; }
+.jira-pool-table .jira-profile-link:hover { text-decoration:underline; }
+.jira-issue-heading { display:flex; align-items:baseline; gap:2px 10px; flex-wrap:wrap; font-weight:600; }
+.jira-issue-heading small { margin-top:0; font-weight:400; }
+.jira-classification-action { margin-top:4px; font-size:11px; }
+#jiraClassification { width:min(540px,92vw); overflow-wrap:anywhere; }
+#jiraClassification h2 { margin-bottom:16px; }
+#jiraClassification p { margin:6px 0 0; font-size:13px; line-height:1.75; color:#596177; }
+#jiraClassification dl { display:grid; grid-template-columns:auto 1fr; gap:8px 16px; padding:14px 16px; margin:16px 0; border-radius:10px; background:#f7f8fb; font-size:13px; }
+#jiraClassification dt { color:#70798d; }
+#jiraClassification dd { margin:0; font-weight:500; }
+#jiraClassification .jira-classification-reason { white-space:pre-wrap; }
+.jira-pool-table .jira-issue-title { color:#596177; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; line-height:1.65; margin-top:4px; }
 .jira-pool-commits { display:flex; flex-direction:column; align-items:center; gap:5px; }
 .jira-pool-commits>span { display:inline-flex; align-items:baseline; gap:7px; max-width:100%; }
 .jira-pool-commits .jira-repository { color:#8791a3; font-size:11px; }
@@ -334,10 +344,13 @@ tr[data-account-record] { cursor:pointer; }
 }
 
 /* Execution history is opened from a single table action. */
-.jira-pool-table td { padding-top:12px; padding-bottom:12px; }
+.jira-pool-table td { padding-top:10px; padding-bottom:10px; }
 .jira-table .jira-executions-view { border:0; background:transparent; padding:5px 10px; color:var(--p); font:inherit; cursor:pointer; border-radius:6px; }
 .jira-table .jira-executions-view:hover { background:#f0eef9; }
 .jira-table .jira-executions-view:focus-visible { outline:2px solid var(--p); outline-offset:2px; }
+.jira-pool-table .jira-pool-delete { padding:5px 2px; color:#bb3232; white-space:nowrap; }
+.jira-pool-table .jira-pool-delete:hover { background:#fff0f0; }
+.jira-pool-table td:last-child { padding-inline:2px; }
 .jira-execution-empty { color:#a0a5b1; font-size:11px; }
 #jiraBlockedReason { max-height:calc(100dvh - 40px); overflow:hidden; overscroll-behavior:contain; width:min(760px,94vw); padding:28px; border:1px solid #e8e9f0; border-radius:16px; box-shadow:0 20px 70px #25223e26; }
 #jiraBlockedReason[open] { display:flex; flex-direction:column; }
@@ -378,6 +391,36 @@ body:has(#jiraBlockedReason[open]) { overflow:hidden; }
 #jiraBlockedReason .jira-execution-process:focus-visible { outline:2px solid var(--p); outline-offset:2px; }
 @media(max-width:500px) { .jira-execution-machines { grid-template-columns:1fr; } .jira-execution-commits { flex-direction:column; gap:8px; } }
 
+
+/* 项目资料沿用角色卡片的标题、信息区和底部操作栏。 */
+.content.project-profile-grid { grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr)); }
+dialog > .project-profile-card { display:block; padding:0; border:0; box-shadow:none; }
+dialog > .project-profile-card .role-card-footer { padding-top:16px; }
+.project-profile-card .profile-json { margin-bottom:16px; }
+.profile-json h4 { margin:0 0 8px; font-size:13px; font-weight:600; }
+.profile-json pre { margin:0; padding:12px 14px; max-height:32dvh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; background:#f7f8fc; border-radius:8px; color:#424960; font:13px/1.6 ui-monospace,monospace; }
+.profile-json small { display:block; margin-top:6px; font-size:12px; color:#737c8e; }
+dialog > .project-profile-card .role-card-footer button { min-width:78px; padding:8px 16px; font-size:14px; }
+.project-profile-card .role-card-heading { align-items:center; padding-right:0; gap:10px; }
+.project-profile-card .role-card-heading h3 { white-space:normal; overflow-wrap:anywhere; margin:0; }
+.profile-folder { display:grid; place-items:center; width:32px; height:32px; flex:none; color:var(--p); background:#f1effc; border-radius:9px; }
+.project-profile-card .profile-details {
+  grid-template-columns:max-content minmax(0,1fr);
+  align-items:baseline;
+  gap:10px 14px;
+  margin:16px 0;
+  padding:12px 14px;
+  font-size:13px;
+  line-height:1.6;
+}
+.profile-details dt, .profile-details .profile-default { color:#737c8e; }
+.profile-details dd { margin:0; min-width:0; overflow-wrap:anywhere; color:#424960; }
+.profile-credentials { display:flex; flex-wrap:wrap; gap:5px; }
+.profile-credential { max-width:100%; padding:1px 8px; border:1px solid #e4e0fa; border-radius:6px; background:#f0eefc; color:#5750bd; font-size:12px; font-weight:600; }
+.project-profile-card .role-card-footer button { color:var(--p); border-color:#dedaf7; }
+.project-profile-card .role-card-footer button:hover { background:#f5f4ff; }
+.project-profile-card .role-card-footer button:disabled { opacity:.6; cursor:wait; }
+@media(max-width:600px) { .content.project-profile-grid { grid-template-columns:minmax(0,1fr); } }
 
 /* Jira accounts share the management palette with a compact information panel. */
 .content.jira-account-content { grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr)); align-items:stretch; }
@@ -535,14 +578,13 @@ body:has(#jiraBlockedReason[open]) { overflow:hidden; }
 .jira-sop-history { margin-top:5px; }
 .jira-sop-history[open] summary { margin-bottom:6px; }
 
-.jira-pool-scoped th:first-child { width:20%; }
+.jira-pool-scoped th:first-child { width:17%; }
 .jira-pool-scoped th:nth-child(2),.jira-pool-scoped th:nth-child(3) { width:8%; }
-.jira-pool-scoped th:nth-child(4) { width:10%; text-align:center; }
-.jira-pool-scoped th:nth-child(5) { width:12%; }
-.jira-pool-scoped th:nth-child(6),.jira-pool-scoped th:nth-child(7) { width:10%; }
+.jira-pool-scoped th:nth-child(4) { width:9%; text-align:center; }
+.jira-pool-scoped th:nth-child(6),.jira-pool-scoped th:nth-child(7) { width:9%; }
 .jira-pool-scoped th:nth-child(8) { width:9%; }
-.jira-pool-scoped th:nth-child(9) { width:6%; }
-.jira-pool-scoped th:last-child { width:7%; }
+.jira-pool-scoped th:nth-child(9) { width:7%; }
+.jira-pool-scoped th:nth-child(10),.jira-pool-scoped th:nth-child(11) { width:6%; }
 
 @container (max-width:850px) {
   .jira-pool-table,.jira-pool-table tbody { display:block; }

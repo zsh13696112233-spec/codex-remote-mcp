@@ -22,6 +22,11 @@ async function openSopJiraEditor(){
   if(!editor.error)await loadSopJiraOptions();
 }
 
+function jiraAccountOptions(group,id){
+  const choices=(state.jiraAccounts||[]).filter(a=>a.groupId===group&&a.enabled&&a.testStatus==='passed'&&a.executorAlias);
+  return '<option value="">请选择中央 Jira 账号</option>'+(id&&!choices.some(a=>a.id===id)?`<option value="${esc(id)}" selected disabled>原账号不可用，请重新选择</option>`:'')+choices.map(a=>`<option value="${esc(a.id)}" ${a.id===id?'selected':''}>${esc(a.name)}（${esc(a.username||'未获取登录名')}）</option>`).join('');
+}
+
 function sopJiraKey(d){return JSON.stringify([d.groupId,d.jiraConnectionId,d.jiraProject,d.jiraIssueType])}
 function sopJiraSelected(value){return [...new Set((value||'').split(/[,，]/).map(v=>v.trim()).filter(Boolean))]}
 function sopJiraChoices(field, values, selected){

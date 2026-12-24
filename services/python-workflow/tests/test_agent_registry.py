@@ -35,6 +35,16 @@ class RegistryTests(unittest.TestCase):
         return self.registry.save_agent({"ip": ip, "port": 4500, "groupId": group or self.group,
                                          "capabilities": capabilities or ["supervisor"]})
 
+    def test_sidecar_auth_reuses_supervisor_config_and_skips_executor(self):
+        from codex_orchestrator_mcp import AgentConfig
+        supervisor = self.machine()["agentId"]
+        self.machine(ip="127.0.0.2", capabilities=["executor"])
+        (self.root / "127.0.0.1.token").write_text("fixture", encoding="utf-8")
+        with patch.object(AgentConfig, "from_dict", wraps=AgentConfig.from_dict) as parse:
+            for _ in range(2):
+                self.assertEqual(self.gateway.authenticate_sidecar("Bearer fixture"), supervisor)
+        self.assertEqual([call.args[0] for call in parse.call_args_list], [supervisor])
+
     def test_debug_mode_contract_persistence_and_upgrade(self):
         machine = self.machine(capabilities=["executor"])
         key = machine["agentId"]

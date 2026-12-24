@@ -3,7 +3,9 @@
 import json
 import zlib
 import sqlite3
+from ipaddress import ip_address, ip_network
 from typing import Any
+from urllib.parse import urlsplit
 
 from workflow_resources import acquire
 from workflow_jira import compatible_agent
@@ -27,6 +29,38 @@ def matches_selection(candidate, selected: str | None) -> bool:
     return bool(candidate["debug_mode"]) and candidate["id"] == selected
 
 
+INTRANET_NETWORKS = tuple(ip_network(cidr) for cidr in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7'))
+
+
+def intranet_ip(host):
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    return any(address in network for network in INTRANET_NETWORKS)
+
+
+def profile_blocker(agent, profile):
+    cwd = profile['workingDirectory']
+    if cwd and cwd != agent.cwd and not agent.allow_cwd_override:
+        return '执行机不允许使用项目资料指定的目录。'
+    if profile['mode'] == 'standard':
+        return '项目目录需要执行机写入权限。' if cwd and not agent.allow_write else ''
+    if not (agent.token_env or agent.token_file):
+        return 'Jira 任务需要配置执行机连接认证。'
+    if not agent.allow_write or not agent.allow_full_access:
+        return 'Jira 任务需要执行机写入和完全访问权限。'
+    if agent.url.startswith('wss://'):
+        return ''
+    if not agent.url.startswith('ws://') or not intranet_ip(urlsplit(agent.url).hostname):
+        return 'Jira 任务需要使用内网 IP 的 WS 连接或 WSS 连接。'
+    return ''
+
+
+def supports_profile(agent, profile):
+    return not profile_blocker(agent, profile)
+
+
 def select_executor(db: sqlite3.Connection, workflow_id: str, supervisor_id: str, timestamp: str, eligible: set[str] | None = None) -> bool:
     """在领取监督租约的同一个事务中完成整项资源分配。"""
     from agent_registry import AgentRegistry
@@ -43,12 +77,13 @@ def select_executor(db: sqlite3.Connection, workflow_id: str, supervisor_id: str
         return False
     row = db.execute("SELECT spec_json,spec_zlib FROM workflows WHERE workflow_id=?", (workflow_id,)).fetchone()
     spec = decode(row)
-    if spec.get("jira") and not compatible_agent(supervisor_config):
+    if spec.get("jira") and not spec.get("projectProfile") and not compatible_agent(supervisor_config):
         return False
     candidates = db.execute("""SELECT * FROM registered_agents WHERE group_id=?
         AND deleted_at IS NULL AND test_status='passed' AND id<>? ORDER BY id""",
                             (allocation["group_id"], supervisor_id)).fetchall()
     compatible = False
+    blockers = set()
     selected = spec.get("debugExecutorId")
     for candidate in candidates:
         if not matches_selection(candidate, selected):
@@ -56,10 +91,17 @@ def select_executor(db: sqlite3.Connection, workflow_id: str, supervisor_id: str
         agent = AgentRegistry.config_from_row(candidate["id"], candidate)
         if not agent.enabled or "executor" not in agent.capabilities:
             continue
-        if spec.get("jira") and not compatible_agent(agent):
+        if spec.get("jira") and not spec.get("projectProfile") and not compatible_agent(agent):
             continue
         profiles = agent.public_dict()["permission_profiles"]
+        profile = spec.get('projectProfile')
+        cwd = (profile or {}).get('workingDirectory') or agent.cwd
+        blocker = profile_blocker(agent, profile) if profile else ''
+        if blocker:
+            blockers.add(blocker)
+            continue
         if any(node["permissionProfile"] not in profiles for node in spec["nodes"]):
+            blockers.add('执行机权限不满足全部步骤要求。')
             continue
         compatible = True
         if eligible is not None and candidate["id"] not in eligible:
@@ -67,14 +109,16 @@ def select_executor(db: sqlite3.Connection, workflow_id: str, supervisor_id: str
         if not acquire(db, workflow_id, [supervisor_id, candidate["id"]], timestamp):
             continue
         db.execute("""UPDATE workflow_allocations SET supervisor_id=?,executor_id=?,cwd=?,assigned_at=?,waiting_reason=''
-            WHERE workflow_id=?""", (supervisor_id, candidate["id"], agent.cwd, timestamp, workflow_id))
+            WHERE workflow_id=?""", (supervisor_id, candidate["id"], cwd, timestamp, workflow_id))
         db.execute("UPDATE workflows SET supervisor_agent_id=? WHERE workflow_id=?", (supervisor_id, workflow_id))
         db.execute("UPDATE workflow_nodes SET agent_id=?,cwd=?,executor_type='remote' WHERE workflow_id=?",
-                   (candidate["id"], agent.cwd, workflow_id))
+                   (candidate["id"], cwd, workflow_id))
         return True
     reason = "等待本组满足全部步骤要求的空闲执行机。" if compatible else "组内没有已启用、检测通过且满足步骤权限的执行机。"
     if selected:
         reason = "等待所选调试执行机空闲并满足任务要求。"
+    if not compatible and len(blockers) == 1:
+        reason = next(iter(blockers))
     changed = db.execute("UPDATE workflow_allocations SET waiting_reason=? WHERE workflow_id=? AND waiting_reason<>?", (reason, workflow_id, reason)).rowcount
     if changed:
         db.execute("UPDATE workflows SET state_version=state_version+1 WHERE workflow_id=?", (workflow_id,))

@@ -36,7 +36,43 @@ public record SopSaveRequest(
     Boolean dingtalkShowExecutionDetails,
     @Size(max = 32) String defaultStepReasoningEffort,
     @Size(max = 16) String dispatchMode,
-    @Valid JiraDispatchRequest jira) {
+    @Valid JiraDispatchRequest jira,
+    @Size(max = 36) String projectProfileId,
+    @Size(max = 16) String projectMode) {
+  public SopSaveRequest(
+      String name,
+      String description,
+      String supervisorAgentId,
+      Integer supervisorTimeoutSec,
+      String defaultStepModel,
+      Boolean enabled,
+      String advanceMode,
+      String dingtalkTargetId,
+      List<SopStepRequest> steps,
+      String groupId,
+      Boolean dingtalkShowExecutionDetails,
+      String defaultStepReasoningEffort,
+      String dispatchMode,
+      JiraDispatchRequest jira) {
+    this(
+        name,
+        description,
+        supervisorAgentId,
+        supervisorTimeoutSec,
+        defaultStepModel,
+        enabled,
+        advanceMode,
+        dingtalkTargetId,
+        steps,
+        groupId,
+        dingtalkShowExecutionDetails,
+        defaultStepReasoningEffort,
+        dispatchMode,
+        jira,
+        null,
+        null);
+  }
+
   public SopSaveRequest(
       String name,
       String description,

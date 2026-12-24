@@ -14,6 +14,65 @@ from workflow_gateway import create_app, main
 
 
 class GatewayStartupTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'darwin', '仅 macOS 的本机重启保护')
+    def test_restart_and_workflow_submission_exclude_each_other(self):
+        import fcntl
+        from starlette.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("workflow_service_config.SERVICE_CONFIG_PATH", Path(directory, "config.json")):
+            app = create_app(db_path=Path(directory, "workflow.db"))
+            gateway = app.state.gateway
+            with Path(str(gateway.store.path) + '.restart.lock').open('a') as lock:
+                async def submit(payload):
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return {"workflowId": "demo"}
+
+                with patch.object(gateway, 'submit', side_effect=submit) as mocked, TestClient(app) as client:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    self.assertEqual(client.post('/workflows', json={}).status_code, 503)
+                    mocked.assert_not_called()
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    self.assertEqual(client.post('/workflows', json={}).status_code, 202)
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_idle_gateway_keeps_wal_open_without_holding_a_transaction(self):
+        from starlette.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("workflow_service_config.SERVICE_CONFIG_PATH", Path(directory, "config.json")):
+            app = create_app(db_path=Path(directory, "workflow.db"))
+            gateway = app.state.gateway
+            wal = Path(directory, "workflow.db-wal")
+            with gateway.store._connect() as db:
+                db.execute("""INSERT INTO document_chat_messages
+                    (workflow_id,document_id,message_id,text,state)
+                    VALUES ('demo','doc','msg','test','running')""")
+            # 暂停后台轮询，确保业务连接全部关掉后仍能复用 WAL。
+            with patch.object(gateway, "start"), TestClient(app):
+                with gateway.store._connect() as db:
+                    state = db.execute("SELECT state FROM document_chat_messages").fetchone()[0]
+                    self.assertEqual(state, "uncertain")
+                    db.execute("UPDATE document_chat_messages SET reply='done'")
+                self.assertTrue(wal.exists())
+                with gateway.store._connect() as db:
+                    self.assertEqual(tuple(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()), (0, 0, 0))
+            self.assertFalse(wal.exists())
+            with gateway.store._connect() as db:
+                self.assertEqual(db.execute("SELECT reply FROM document_chat_messages").fetchone()[0], "done")
+
+    def test_gateway_releases_wal_on_startup_failure(self):
+        from starlette.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("workflow_service_config.SERVICE_CONFIG_PATH", Path(directory, "config.json")):
+            app = create_app(db_path=Path(directory, "workflow.db"))
+            with patch.object(app.state.gateway, "start", side_effect=RuntimeError("startup failed")):
+                with self.assertRaisesRegex(RuntimeError, "startup failed"), TestClient(app):
+                    self.fail("启动失败时不应提供服务")
+            self.assertFalse(Path(directory, "workflow.db-wal").exists())
+
     def test_startup_timings_and_first_ready_probe(self):
         from starlette.testclient import TestClient
 
@@ -119,7 +178,7 @@ class GatewayStartupTests(unittest.TestCase):
                     pass
                 factory.assert_not_called()
                 self.assertIs(config.app(), application)
-                factory.assert_called_once_with(db_path='chosen.db')
+                factory.assert_called_once_with(db_path='chosen.db', listen_address=listener.getsockname())
             return SimpleNamespace(run=run, started=True)
 
         with patch('sys.argv', ['gateway', '--host', '127.0.0.1', '--port', '0', '--db', 'chosen.db']), \

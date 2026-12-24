@@ -34,6 +34,7 @@ config/set-app-server-token.bat
 *.skills.lock
 skill-packages/
 *.mcp.lock
+*.restart.lock
 mcp-packages/
 
 # Independent test environment runtime

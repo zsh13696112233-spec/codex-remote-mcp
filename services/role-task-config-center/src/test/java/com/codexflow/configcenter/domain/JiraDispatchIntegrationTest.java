@@ -4,14 +4,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.codexflow.configcenter.GroupedFixtureSupport;
+import com.codexflow.configcenter.client.GatewayClient.IssueSop;
+import com.codexflow.configcenter.client.GatewayFailure;
 import com.codexflow.configcenter.dto.JiraDispatchRequest;
 import com.codexflow.configcenter.dto.SopSaveRequest;
 import com.codexflow.configcenter.dto.SopStepRequest;
 import com.codexflow.configcenter.dto.TaskDefinitionSaveRequest;
 import com.codexflow.configcenter.dto.TaskScheduleRequest;
+import com.codexflow.configcenter.web.ProjectProfileController;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
@@ -27,10 +34,14 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.node.ObjectNode;
 
-@SpringBootTest
+// 历史归属同步每轮只扫描 20 个任务，避免其他测试类的运行记录挤占这一批。
+@SpringBootTest(
+    properties =
+        "spring.datasource.url=jdbc:h2:mem:jira_dispatch;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1")
 class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
   // 测试显式触发服务；禁止真实定时任务跨用例访问已重置的网关模拟对象。
   @org.springframework.test.context.bean.override.mockito.MockitoBean(name = "taskScheduler")
@@ -41,11 +52,56 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
   @Autowired ConfigService config;
   @Autowired WorkflowRunStore runs;
   @Autowired TaskLaunchStore launches;
+  @Autowired DingTalkTaskBindingDirectory dingTalk;
   @Autowired TaskScheduleStore schedules;
+  @Autowired ProjectProfileController profiles;
   @Autowired JdbcTemplate jdbc;
   @Autowired com.codexflow.configcenter.application.WorkflowRunService service;
 
   @Autowired TransactionTemplate transaction;
+
+  @org.springframework.test.context.bean.override.mockito.MockitoSpyBean
+  com.codexflow.configcenter.application.JiraPoolService pool;
+
+  @org.junit.jupiter.api.BeforeEach
+  void holdImmediateDispatch() {
+    // 其余用例自行推进派发状态。
+    doNothing().when(pool).onEnqueued(any());
+  }
+
+  @Test
+  void webDispatchWakesOnceAfterCommitWithoutScheduledScan() {
+    doCallRealMethod().when(pool).onEnqueued(any());
+    var sop = unmountedSop();
+    String sopId = sop.path("id").asText();
+    var task =
+        config.createTask(
+            grouped(new TaskDefinitionSaveRequest("立即派发 " + sopId, "处理", sopId, null, true)), true);
+    String taskId = task.path("id").asText();
+    when(groupGateway.post(eq("/jira-collections"), any()))
+        .thenReturn(sop.objectNode().put("state", "ready").put("pending", 0));
+    transaction.executeWithoutResult(
+        tx -> {
+          service.runLatest(taskId, null);
+          tx.setRollbackOnly();
+        });
+    verify(pool, never()).onEnqueued(any());
+    String id =
+        transaction.execute(
+            tx -> {
+              var queued = service.runLatest(taskId, null);
+              var duplicate = service.runLatest(taskId, null);
+              assertThat(duplicate.path("requestId")).isEqualTo(queued.path("requestId"));
+              verify(pool, never()).onEnqueued(any());
+              return queued.path("requestId").asText();
+            });
+    verify(pool).onEnqueued(new JiraRequestStore.Enqueued(id));
+    Awaitility.await()
+        .atMost(5, TimeUnit.SECONDS)
+        .until(() -> "empty".equals(requests.status(id).path("state").asText()));
+    verify(groupGateway).post(eq("/jira-collections"), any());
+    assertThat(runs.listRuns(taskId)).isEmpty();
+  }
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
@@ -142,47 +198,455 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
   }
 
   @Test
-  void independentCollectionIncludesEnabledTasksWithoutScheduleAndCreatesNoLaunch() {
+  @org.springframework.transaction.annotation.Transactional
+  void pendingDispatchProtectsOriginalSopAfterTaskChanges() {
+    String original = unmountedSop().path("id").asText();
+    String replacement = unmountedSop().path("id").asText();
+    when(groupGateway.issueSops()).thenReturn(Set.of(new IssueSop(GROUP, original)));
+    var task =
+        config.createTask(grouped(new TaskDefinitionSaveRequest("接单", "处理", original, null, true)));
+    String taskId = task.path("id").asText();
+    requests.enqueue(taskId, "web", null);
+    config.updateTask(
+        taskId, grouped(new TaskDefinitionSaveRequest("接单", "处理", replacement, null, true)));
+    assertThatThrownBy(() -> config.deleteSop(original)).hasMessageContaining("待派发");
+    verify(groupGateway, never()).post(eq("/jira-intake-targets/withdraw"), any());
+  }
+
+  @Test
+  void targetSyncExcludesLegacyJqlAndCreatesNoLaunch() {
     var task = task();
-    var taskId = task.path("id").asText();
     var before = jdbc.queryForObject("SELECT COUNT(*) FROM codex_jira_requests", Integer.class);
     var captured =
         new java.util.concurrent.atomic.AtomicReference<tools.jackson.databind.JsonNode>();
-    when(groupGateway.post(eq("/jira-polling"), any()))
+    when(groupGateway.post(eq("/jira-intake-targets"), any()))
         .thenAnswer(
             call -> {
               captured.set(call.getArgument(1));
               return task.objectNode();
             });
-    collections.synchronize();
-    var collected =
-        captured
-            .get()
-            .path("tasks")
-            .valueStream()
-            .filter(row -> row.path("taskDefinitionId").asText().equals(taskId))
-            .findFirst()
-            .orElseThrow();
-    assertThat(collected.path("sopId").asText()).isEqualTo(task.path("sopId").asText());
-    assertThat(collected.path("sopName").asText()).isEqualTo(task.path("sopName").asText());
-    assertThat(
-            captured
-                .get()
-                .path("tasks")
-                .valueStream()
-                .anyMatch(row -> row.path("taskDefinitionId").asText().equals(taskId)))
-        .isTrue();
+    var target = unmountedSop().path("id").asText();
+    assertThat(captured.get().path("targets").toString()).contains(target);
+    when(groupGateway.issueSops()).thenReturn(Set.of(new IssueSop(GROUP, target)));
+    captured.set(null);
+    transaction.executeWithoutResult(
+        status -> {
+          config.deleteSop(target);
+          assertThat(captured.get()).isNull();
+          status.setRollbackOnly();
+        });
+    assertThat(captured.get().path("targets").toString()).contains(target);
+    assertThat(captured.get().path("deleted").toString()).doesNotContain(target);
+    assertThat(config.getSop(target).path("autoReceive").asBoolean()).isTrue();
+    config.deleteSop(target);
+    verify(groupGateway, org.mockito.Mockito.times(2))
+        .post(
+            "/jira-intake-targets/withdraw",
+            task.objectNode()
+                .put("groupId", GROUP)
+                .put("sopId", target)
+                .put("operation", "delete"));
+    assertThat(captured.get().path("targets").toString()).doesNotContain(target);
+    assertThat(captured.get().path("deleted").valueStream())
+        .contains(task.objectNode().put("groupId", GROUP).put("sopId", target));
+    assertThat(captured.get().path("targets").isArray()).isTrue();
+    assertThat(captured.get().toString()).doesNotContain(task.path("sopId").asText(), "jql");
     assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM codex_jira_requests", Integer.class))
         .isEqualTo(before);
-    jdbc.update("UPDATE codex_sop_task_definitions SET enabled=FALSE WHERE id=?", taskId);
-    collections.synchronize();
+  }
+
+  @Test
+  void editTokenUsesDedicatedGatewayRouteAndDisablesCaching() throws Exception {
+    String id = UUID.randomUUID().toString();
+    var body = tools.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+    body.put("groupId", GROUP).put("version", 1);
+    var result = body.objectNode().put("token", "fixture-value");
+    when(groupGateway.post("/project-profiles/" + id + "/edit-token", body)).thenReturn(result);
+    var request = new MockHttpServletRequest();
+    request.setRemoteAddr("192.168.1.5");
+    var response = profiles.editToken(id, body, request);
+    assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
+    assertThat(response.getBody()).isEqualTo(result);
+    request.setRemoteAddr("203.0.113.5");
+    assertThat(profiles.editToken(id, body, request).getStatusCode().value()).isEqualTo(403);
+  }
+
+  @Test
+  @org.springframework.transaction.annotation.Transactional
+  void classifiedSopRoutesExistingTasksWithoutChangingTaskSource() {
+    var sop = unmountedSop();
+    String id = sop.path("id").asText();
+    var body = grouped(new TaskDefinitionSaveRequest("自动接单 " + id, "处理", id, null, true));
+    var task = config.createTask(body);
+    String taskId = task.path("id").asText();
+    assertThat(runs.jiraSchedulingSpec(taskId)).isNull();
+    var target = new com.codexflow.configcenter.client.GatewayClient.IssueSop(GROUP, id);
+    when(groupGateway.issueSops()).thenReturn(Set.of(target));
+    assertThat(config.getSop(id).path("autoReceive").asBoolean()).isTrue();
+    assertThat(config.getTask(taskId).path("fromIssuePool").asBoolean()).isTrue();
+    assertThat(config.updateTask(taskId, body).path("legacyIssueTask").asBoolean()).isFalse();
+    String copy = config.copyTask(taskId).path("id").asText();
+    assertThat(config.getTask(copy).path("fromIssuePool").asBoolean()).isTrue();
+    assertThat(dingTalk.jiraTaskNamed(body.name())).isEqualTo(taskId);
+    assertThatThrownBy(() -> launches.reserveLatest(taskId)).hasMessageContaining("领取");
+    assertThat(runs.listRuns(taskId)).isEmpty();
+    var queued = service.runLatest(taskId, null);
+    var request = requests.status(queued.path("requestId").asText());
+    assertThat(request.at("/spec/jira/defaultProfileId").isNull()).isTrue();
+    assertThatThrownBy(() -> config.deleteSop(id)).hasMessageContaining("任务定义引用");
+    var binding = sop.objectNode().put("issueKey", "GAME-12");
+    var card =
+        binding
+            .putObject("projectProfile")
+            .put("mode", "business")
+            .put("id", UUID.randomUUID().toString())
+            .put("revision", UUID.randomUUID().toString())
+            .put("workingDirectory", "D:/game");
+    var run = requests.prepare(request.path("requestId").asText(), taskId, binding).prepared();
+    assertThat(run.payload().path("projectProfile")).isEqualTo(card);
+    assertThat(run.payload().at("/jiraReservation/issueKey").asText()).isEqualTo("GAME-12");
+    requests.state(request.path("requestId").asText(), "started", "已提交");
+    assertThat(runs.jiraSchedulingSpec(taskId)).isNotNull();
+    assertThat(config.getTask(copy).path("fromIssuePool").asBoolean()).isTrue();
+    when(groupGateway.issueSops())
+        .thenReturn(
+            Set.of(
+                new com.codexflow.configcenter.client.GatewayClient.IssueSop(
+                    UUID.randomUUID().toString(), id)));
+    assertThat(runs.jiraSchedulingSpec(taskId)).isNull();
+    assertThat(config.getTask(copy).path("fromIssuePool").asBoolean()).isFalse();
+    assertThat(runs.prepareRetry(run.workflowId()).payload().path("projectProfile"))
+        .isEqualTo(card);
+  }
+
+  @Test
+  @org.springframework.transaction.annotation.Transactional
+  void scheduledAutoReceiveDoesNotStartADirectRunWhenEmpty() {
+    String id = unmountedSop().path("id").asText();
+    var task =
+        config.createTask(
+            grouped(new TaskDefinitionSaveRequest("定时接单 " + id, "处理", id, null, true)));
+    String taskId = task.path("id").asText();
+    String rule =
+        (String)
+            schedules
+                .save(
+                    null,
+                    new TaskScheduleRequest("定时接单", id, taskId, "interval", null, 5, true, GROUP))
+                .get("id");
+    try {
+      when(groupGateway.issueSops())
+          .thenReturn(
+              Set.of(new com.codexflow.configcenter.client.GatewayClient.IssueSop(GROUP, id)));
+      jdbc.update(
+          "UPDATE codex_task_schedules SET next_at=? WHERE id=?",
+          Instant.now().minusSeconds(1),
+          rule);
+      var dispatch =
+          schedules.claimDispatches(ZonedDateTime.now(ZoneId.of("Asia/Shanghai")), 100).stream()
+              .filter(d -> d.taskId().equals(taskId))
+              .findFirst()
+              .orElseThrow();
+      assertThat(service.enqueueScheduledJira(taskId, dispatch.token())).isTrue();
+      assertThat(runs.listRuns(taskId)).isEmpty();
+      var requestId =
+          jdbc.queryForObject(
+              "SELECT id FROM codex_jira_requests WHERE task_definition_id=? AND source='schedule'",
+              String.class,
+              taskId);
+      assertThat(requests.status(requestId).at("/spec/jira/source").asText()).isEqualTo("sop");
+      requests.state(requestId, "empty", "无单");
+      assertThat(config.getTask(taskId).path("fromIssuePool").asBoolean()).isTrue();
+    } finally {
+      schedules.delete(rule);
+    }
+  }
+
+  private ObjectNode unmountedSop() {
+    return config.createSop(groupDefinition(true, null));
+  }
+
+  private SopSaveRequest groupDefinition(boolean enabled, String profileId) {
+    String role =
+        jdbc.queryForObject(
+            "SELECT id FROM codex_sop_roles ORDER BY created_at LIMIT 1", String.class);
+    var step =
+        new SopStepRequest(
+            "步骤", role, "处理", null, null, null, null, null, null, null, null, Set.of(), Set.of());
+    return new SopSaveRequest(
+        "修复",
+        null,
+        null,
+        null,
+        null,
+        enabled,
+        "automatic",
+        null,
+        List.of(step),
+        GROUP,
+        false,
+        null,
+        "group",
+        null,
+        profileId,
+        null);
+  }
+
+  @Test
+  void automaticBindingSurvivesDisableAndBlocksManualAttachmentAndUnsafeDeletion() {
+    var sop = unmountedSop();
+    String id = sop.path("id").asText();
+    when(groupGateway.issueSops()).thenReturn(Set.of(new IssueSop(GROUP, id)));
+    assertThat(config.updateSop(id, groupDefinition(false, null)).path("autoReceive").asBoolean())
+        .isTrue();
+    assertThat(config.updateSop(id, groupDefinition(true, null)).path("autoReceive").asBoolean())
+        .isTrue();
+    String profile = UUID.randomUUID().toString();
+    when(groupGateway.get("/project-profiles/" + profile))
+        .thenReturn(sop.objectNode().put("groupId", GROUP));
+    var directory = sop.objectNode();
+    String otherGroup = UUID.randomUUID().toString();
+    var groups = directory.putArray("groups");
+    groups.addObject().put("id", GROUP).put("name", "测试组");
+    groups.addObject().put("id", otherGroup).put("name", "其他分组");
+    when(groupGateway.get("/agent-groups")).thenReturn(directory);
+    assertThatThrownBy(() -> config.assignGroups("sops", List.of(id), otherGroup))
+        .hasMessageContaining("不能更改所属分组");
+    var attached = groupDefinition(true, profile);
+    assertThatThrownBy(() -> config.updateSop(id, attached)).hasMessageContaining("不能手动挂载");
+    verify(groupGateway, never()).post(eq("/jira-intake-targets/withdraw"), any());
+    when(groupGateway.post(eq("/jira-intake-targets/withdraw"), any()))
+        .thenThrow(new GatewayFailure(409, "conflict"));
+    assertThatThrownBy(() -> config.deleteSop(id)).hasMessageContaining("暂时不能删除");
+    assertThat(config.getSop(id).path("autoReceive").asBoolean()).isTrue();
+    // 编辑时还未接单，撤下目标前发生了首次分类。
+    when(groupGateway.issueSops()).thenReturn(Set.of());
+    assertThatThrownBy(() -> config.updateSop(id, attached)).hasMessageContaining("已自动接单");
+    assertThat(config.getSop(id).path("acceptsIssues").asBoolean()).isTrue();
+  }
+
+  @Test
+  void unmountedSopCanRunDirectlyOrFromThePoolWithoutChangingItsDefinition() {
+    String profileId = UUID.randomUUID().toString();
+    var sop = unmountedSop();
+    var step =
+        new SopStepRequest(
+            "步骤",
+            sop.at("/steps/0/roleId").asText(),
+            "处理",
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            Set.of(),
+            Set.of());
+    String id = sop.path("id").asText();
+    assertThat(sop.path("acceptsIssues").asBoolean()).isTrue();
+    var profile =
+        sop.objectNode()
+            .put("groupId", GROUP)
+            .put("revision", UUID.randomUUID().toString())
+            .put("workingDirectory", "D:/collect");
+    when(groupGateway.get("/project-profiles/" + profileId)).thenReturn(profile);
+    var attached =
+        new SopSaveRequest(
+            "采集",
+            null,
+            null,
+            null,
+            null,
+            true,
+            "automatic",
+            null,
+            List.of(step),
+            GROUP,
+            false,
+            null,
+            "group",
+            null,
+            profileId,
+            null);
+    var collector = config.createSop(attached);
+    assertThat(collector.path("projectMode").asText()).isEqualTo("collector");
+    assertThat(collector.path("acceptsIssues").asBoolean()).isFalse();
+    var collectTask =
+        grouped(
+            new TaskDefinitionSaveRequest("采集", "采集", collector.path("id").asText(), null, true));
+    assertThatThrownBy(() -> config.createTask(collectTask, true))
+        .isInstanceOf(ConflictFailure.class);
+    var collectRun =
+        runs.prepareLatest(config.createTask(collectTask).path("id").asText()).payload();
+    assertThat(collectRun.at("/projectProfile/mode").asText()).isEqualTo("collector");
+    assertThat(collectRun.has("jira")).isFalse();
+
+    var captured =
+        new java.util.concurrent.atomic.AtomicReference<tools.jackson.databind.JsonNode>();
+    when(groupGateway.post(eq("/jira-intake-targets"), any()))
+        .thenAnswer(
+            call -> {
+              captured.set(call.getArgument(1));
+              return sop.objectNode();
+            });
+    collections.synchronizeTargets();
+    var targets = captured.get().path("targets");
+    assertThat(targets.toString()).contains(id).doesNotContain(collector.path("id").asText());
     assertThat(
-            captured
-                .get()
-                .path("tasks")
+            targets
                 .valueStream()
-                .anyMatch(row -> row.path("taskDefinitionId").asText().equals(taskId)))
-        .isFalse();
+                .filter(row -> id.equals(row.path("sopId").asText()))
+                .findFirst()
+                .orElseThrow()
+                .path("profileId")
+                .isNull())
+        .isTrue();
+
+    var direct =
+        config.createTask(
+            grouped(new TaskDefinitionSaveRequest("直接 " + id, "直接运行", id, null, true)));
+    String directId = direct.path("id").asText();
+    assertThat(runs.jiraSchedulingSpec(directId)).isNull();
+    assertThat(dingTalk.jiraTaskNamed(direct.path("name").asText())).isNull();
+    var directRun = launches.reserveLatest(directId).prepared().payload();
+    assertThat(directRun.has("jira") || directRun.has("projectProfile")).isFalse();
+    assertThat(directRun.path("requireUnassignedSop").asBoolean()).isTrue();
+
+    var definition = grouped(new TaskDefinitionSaveRequest("工单 " + id, "领取", id, null, true));
+    var task = config.createTask(definition, true);
+    String taskId = task.path("id").asText();
+    assertThat(config.updateTask(taskId, definition).path("fromIssuePool").asBoolean()).isTrue();
+    assertThat(config.copyTask(taskId).path("fromIssuePool").asBoolean()).isTrue();
+    assertThat(dingTalk.jiraTaskNamed(definition.name())).isEqualTo(taskId);
+    assertThatThrownBy(() -> config.updateTask(taskId, collectTask))
+        .isInstanceOf(ConflictFailure.class);
+    assertThatThrownBy(() -> config.updateSop(id, attached))
+        .isInstanceOf(ConflictFailure.class)
+        .hasMessageContaining("工单任务");
+    assertThatThrownBy(() -> launches.reserveLatest(taskId))
+        .isInstanceOf(ConflictFailure.class)
+        .hasMessageContaining("领取");
+    assertThat(runs.listRuns(taskId)).isEmpty();
+    var request = requests.enqueue(taskId, "web", null);
+    assertThat(request.at("/spec/jira/defaultProfileId").isNull()).isTrue();
+    assertThat(request.at("/spec/sopId").asText()).isEqualTo(id);
+    var binding = sop.objectNode().put("issueKey", "GAME-12");
+    String revision = UUID.randomUUID().toString();
+    var card =
+        binding
+            .putObject("projectProfile")
+            .put("mode", "business")
+            .put("id", UUID.randomUUID().toString())
+            .put("revision", revision)
+            .put("workingDirectory", "D:/game");
+    var run = requests.prepare(request.path("requestId").asText(), taskId, binding).prepared();
+    assertThat(run.payload().path("projectProfile")).isEqualTo(card);
+    assertThat(run.payload().at("/jiraReservation/issueKey").asText()).isEqualTo("GAME-12");
+    assertThat(runs.prepareRetry(run.workflowId()).payload().path("projectProfile"))
+        .isEqualTo(card);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void businessSopFreezesTheReservedProfileWithOrWithoutADefault(boolean useDefault) {
+    String role =
+        jdbc.queryForObject(
+            "SELECT id FROM codex_sop_roles ORDER BY created_at LIMIT 1", String.class);
+    var step =
+        new SopStepRequest(
+            "步骤", role, "处理工单", null, null, null, null, null, null, null, null, Set.of(), Set.of());
+    String defaultId = useDefault ? UUID.randomUUID().toString() : null;
+    if (useDefault)
+      when(groupGateway.get("/project-profiles/" + defaultId))
+          .thenReturn(
+              tools.jackson.databind.node.JsonNodeFactory.instance
+                  .objectNode()
+                  .put("groupId", GROUP));
+    var sop =
+        config.createSop(
+            new SopSaveRequest(
+                "业务 " + UUID.randomUUID(),
+                null,
+                null,
+                null,
+                null,
+                true,
+                "automatic",
+                null,
+                List.of(step),
+                GROUP,
+                false,
+                null,
+                "group",
+                null,
+                defaultId,
+                "business"));
+    String sopId = sop.path("id").asText();
+    var original =
+        config.createTask(
+            grouped(
+                new TaskDefinitionSaveRequest(
+                    "任务 " + UUID.randomUUID(),
+                    "处理一项",
+                    sopId,
+                    null,
+                    true,
+                    null,
+                    false,
+                    null,
+                    false)));
+    String taskId = original.path("id").asText();
+    collections.synchronizeTargets();
+    assertThat(service.deferScheduledForResources(taskId, "fixture")).isFalse();
+    var request = requests.enqueue(taskId, "web", null);
+    assertThat(request.at("/spec/jira/source").asText()).isEqualTo("sop");
+    assertThat(request.at("/spec/jira/defaultProfileId").asText(null)).isEqualTo(defaultId);
+    assertThat(request.path("spec").has("projectProfile")).isFalse();
+    String revision = UUID.randomUUID().toString();
+    var binding = original.objectNode().put("issueKey", "TEST-1").put("connectionId", revision);
+    var card =
+        binding
+            .putObject("projectProfile")
+            .put("mode", "business")
+            .put("id", UUID.randomUUID().toString())
+            .put("revision", revision)
+            .put("workingDirectory", "D:/other");
+    var run = requests.prepare(request.path("requestId").asText(), taskId, binding).prepared();
+    assertThat(run.payload().path("projectProfile")).isEqualTo(card);
+    assertThat(run.payload().path("jiraReservation").has("projectProfile")).isFalse();
+    assertThat(run.payload().at("/jira/connectionId").asText()).isEqualTo(revision);
+    assertThat(runs.prepareRetry(run.workflowId()).payload().path("projectProfile"))
+        .isEqualTo(card);
+    var replacement =
+        config.createSop(
+            new SopSaveRequest(
+                "新流程",
+                null,
+                null,
+                null,
+                null,
+                true,
+                "automatic",
+                null,
+                List.of(step),
+                GROUP,
+                false,
+                null,
+                "group",
+                null));
+    String copyId = config.copyTask(taskId).path("id").asText();
+    var moved =
+        config.updateTask(
+            copyId,
+            grouped(
+                new TaskDefinitionSaveRequest(
+                    "更换流程", "仍须领取", replacement.path("id").asText(), null, true)));
+    assertThat(moved.path("fromIssuePool").asBoolean()).isTrue();
+    assertThat(runs.jiraSchedulingSpec(copyId).at("/jira/source").asText()).isEqualTo("sop");
+    jdbc.update("UPDATE codex_sop_sops SET project_mode='collector' WHERE id=?", sopId);
+    assertThat(runs.jiraSchedulingSpec(taskId)).isNull();
   }
 
   private ObjectNode task() {
@@ -529,6 +993,8 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
               .orElseThrow();
       assertThat(service.runScheduled(taskId, later.token()).path("requestId").asText())
           .isEqualTo(queuedRequest.path("requestId").asText());
+      verify(pool)
+          .onEnqueued(new JiraRequestStore.Enqueued(queuedRequest.path("requestId").asText()));
       requests.collectionReady(queuedRequest.path("requestId").asText());
       jdbc.update(
           "UPDATE codex_task_schedules SET next_at=? WHERE id=?",

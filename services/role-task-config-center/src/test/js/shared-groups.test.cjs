@@ -12,7 +12,7 @@ function fixture(search='') {
   const navButtons=['roles','groups','skills'].map(page=>({...element(),dataset:{page}}));
   const document={querySelector(selector){if(!nodes.has(selector))nodes.set(selector,element());return nodes.get(selector)},querySelectorAll(selector){return selector==='nav button'?navButtons:[]},addEventListener(){},createElement:element};
   const context=vm.createContext({document,window:{addEventListener(){}},location:{search,href:'http://localhost/'+search},history:{replaceState(){}},URL,URLSearchParams,HTMLElement:class {},console,queueMicrotask(){},setInterval(){},setTimeout(){},confirm(){return false},fetch(){throw Error('Unexpected network request')}});
-  for(const name of ['groups.js','machines.js','run-catalog.js','task-schedules.js','skills.js','jira-accounts.js','jira-sop-options.js','app.js']) {
+  for(const name of ['groups.js','machines.js','run-catalog.js','task-schedules.js','skills.js','jira-sop-options.js','app.js']) {
     let script=fs.readFileSync(path.join(__dirname,'../../main/resources/static',name),'utf8');
     if(name==='app.js')script=script.slice(0,script.indexOf('const initialPage='))+script.slice(script.indexOf('const effortCatalogs ='));
     vm.runInContext(script,context,{filename:name});
@@ -53,6 +53,31 @@ function jiraFixture(jira=null){
   h.run("setDraft({...blankSop(),id:'saved',dispatchMode:'group',name:'Jira 流程',jira:savedJira,steps:[{roleId:'ra',displayName:'步骤',timeoutSec:60}]})");
   return h;
 }
+
+test('new SOPs use project profiles as their only Jira setup entry',()=>{
+  const {run}=fixture('?groupId=a');
+  run('setDraft(blankSop())');
+  const html=run('workflowInspectorHtml()');
+  assert.match(html,/data-sop-field="projectProfileId"/);
+  assert.match(html,/采集资料（选填）/);
+  assert.doesNotMatch(html,/data-sop-field="jiraEnabled"|data-jira-edit|data-sop-field="projectMode"|领取工单执行/);
+  const page=fs.readFileSync(path.join(__dirname,'../../main/resources/static/index.html'),'utf8');
+  assert.match(page,/data-page="project-profiles"/);
+  assert.doesNotMatch(page,/data-page="jira-accounts"|src="jira-accounts\.js/);
+});
+
+test('旧资料配置原样保存，更换为其他资料后用于采集',()=>{
+  const {run}=jiraFixture();
+  for(const mode of ['standard','collector','business']){
+    run(`setDraft({...blankSop(),id:'saved',projectProfileId:'project-a',projectMode:'${mode}'})`);
+    assert.equal(run('sopPayload().jira'),null);
+    run("setDraft({...sopPayload(),id:'saved'})");
+    assert.equal(run('sopPayload().projectProfileId'),'project-a');
+    assert.equal(run('sopPayload().projectMode'),mode);
+    run("state.sop.draft.projectProfileId='project-b'");
+    assert.equal(run('sopPayload().projectMode'),'collector');
+  }
+});
 
 test('Jira status defaults to pending and is editable after reload',()=>{
   const {run}=jiraFixture();
@@ -669,4 +694,62 @@ test('multiple Jira statuses round-trip with roles and reject empty selections',
  assert.match(run('validateSopJira(state.sop.draft)'),/请选择 Jira 状态/);
  run("state.sop.draft.jiraStatus='待办, 10205, 完成'");
  assert.match(run('sopPayload().jira.jql'),/status IN \(10205, "完成"\)/);
+});
+
+test('挂载即采集，清空后同一流程可直接执行也可接收工单',()=>{
+  const {run}=fixture('?groupId=a');
+  run('setDraft({...blankSop(),name:"修复"});addRoleNode("ra",0)');
+  assert.equal(run('validateSop()'),'');
+  assert.equal(run('sopPayload().projectMode'),undefined);
+  assert.match(run('workflowInspectorHtml()'),/data-sop-field="projectProfileId"/);
+  run('state.sop.draft.projectProfileId="card"');
+  assert.equal(run('sopPayload().projectMode'),'collector');
+  assert.equal(run('sopPayload().projectProfileId'),'card');
+  run('setDraft({...sopPayload(),id:"saved"})');
+  assert.match(run('workflowInspectorHtml()'),/已挂载采集资料/);
+  assert.match(run('workflowInspectorHtml()'),/data-sop-field="projectProfileId"/);
+  run('state.sop.draft.projectProfileId=""');
+  assert.equal(run('validateSop()'),'');
+  assert.equal(run('sopPayload().projectMode'),undefined);
+  assert.equal(run('sopPayload().projectProfileId'),undefined);
+  assert.equal(run('isSopDirty()'),true);
+  run('setDraft({...sopPayload(),id:"saved",projectMode:"business",projectProfileId:null})');
+  assert.equal(run('sopPayload().projectMode'),'business');
+  assert.equal(run('sopPayload().projectProfileId'),null);
+});
+
+test('创建统一使用任务定义，分发中心不再提供独立创建入口',async()=>{
+  const {run,nodes,context}=fixture('?groupId=a');
+  const calls=[];
+  context.openTask=(x={})=>calls.push(!!x.fromIssuePool);
+  run("state.page='jira'");
+  await nodes.get('#create').onclick();
+  run("state.page='tasks'");
+  await nodes.get('#create').onclick();
+  assert.deepEqual(calls,[false]);
+});
+
+test('任务跟随所选 SOP，只有旧领取任务限制切换范围',()=>{
+  const {run}=fixture('?groupId=a');
+  run(`state.sops=[
+    {id:'regular',groupId:'a',enabled:true,acceptsIssues:true},
+    {id:'collector',groupId:'a',enabled:true,projectMode:'collector',acceptsIssues:false},
+    {id:'legacy',groupId:'a',enabled:true,projectMode:'business',acceptsIssues:true},
+    {id:'other',groupId:'b',enabled:true,acceptsIssues:true},
+    {id:'disabled',groupId:'a',enabled:false,acceptsIssues:true}
+  ]`);
+  assert.equal(run('taskSopChoices({legacyIssueTask:true},"a").map(s=>s.id).join()'),'regular,legacy');
+  assert.equal(run('taskSopChoices({},"a").map(s=>s.id).join()'),'regular,collector,legacy');
+  assert.equal(run('taskSourceHint({autoReceive:true})'),'');
+  assert.match(run('taskSourceHint({projectMode:"collector"})'),/采集并分配/);
+  assert.equal(run('taskSourceHint({})'),'');
+  run('setDraft({...blankSop(),id:"s",name:"修复",autoReceive:true})');
+  const html=run('workflowInspectorHtml()');
+  assert.doesNotMatch(html,/自动接单|根据工单自动挂载|data-release-issue-sop|采集资料（选填）|data-sop-field="projectProfileId"/);
+  assert.match(html,/data-sop-field="groupId" required disabled/);
+  assert.equal(run('sopPayload().projectProfileId'),undefined);
+  assert.equal(run('sopPayload().autoReceive'),undefined);
+  assert.equal(run('taskSavePath({id:{value:""},dataset:{fromIssuePool:"false"}})'),'/api/task-definitions');
+  assert.equal(run('taskSavePath({id:{value:"id"},dataset:{fromIssuePool:"true"}})'),'/api/task-definitions/id');
+  assert.doesNotMatch(run('taskCard({id:"t",groupId:"a",name:"修复",fromIssuePool:true})'),/自动接单|工单任务/);
 });

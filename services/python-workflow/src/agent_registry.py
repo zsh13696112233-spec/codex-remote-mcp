@@ -5,6 +5,7 @@ import json
 import sqlite3
 import uuid
 from datetime import datetime, timezone
+from functools import lru_cache
 from workflow_service_config import setting
 from typing import Any, TYPE_CHECKING
 from urllib.parse import urlparse
@@ -146,11 +147,24 @@ class AgentRegistry:
     def configs(self) -> dict[str, "AgentConfig"]:
         return {key: self.config_from_row(key, row) for key, row in self.rows().items()}
 
+    def sidecar_configs(self) -> list["AgentConfig"]:
+        # 每次读取仍有效的登记，只取配置了编排模式的机器。模式规范化和权限校验沿用 AgentConfig。
+        with self.store._connect() as db:
+            rows = db.execute("""SELECT id,config FROM registered_agents
+                WHERE deleted_at IS NULL AND json_extract(config,'$.orchestration_mode') IS NOT NULL""").fetchall()
+        return [self.config_from_row(row["id"], row) for row in rows]
+
     @staticmethod
     def config_from_row(agent_id: str, row: dict[str, Any]) -> "AgentConfig":
+        return AgentRegistry._parse_config(agent_id, row["config"])
+
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _parse_config(agent_id: str, encoded: str) -> "AgentConfig":
+        # 缓存不可变的配置和凭据引用；配置变化即更换键，令牌本身仍逐次解析。
         from codex_orchestrator_mcp import AgentConfig
         # 登记目录是默认值，节点可以指定目录；同样适用于此前登记的机器。
-        config = json.loads(row["config"])
+        config = json.loads(encoded)
         config["allow_cwd_override"] = True
         return AgentConfig.from_dict(agent_id, config)
 

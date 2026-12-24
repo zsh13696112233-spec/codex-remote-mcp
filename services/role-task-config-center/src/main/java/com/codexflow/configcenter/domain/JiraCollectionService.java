@@ -3,9 +3,12 @@ package com.codexflow.configcenter.domain;
 import com.codexflow.configcenter.client.GatewayClient;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.event.TransactionPhase;
+import org.springframework.transaction.event.TransactionalEventListener;
 
-/** 同步独立采集范围，不创建启动请求或占用执行资源。 */
+/** 只同步采集 SOP 可选择的接单目标，不读取任务、账号或查询条件。 */
 @Service
 public class JiraCollectionService {
   private final JdbcTemplate jdbc;
@@ -18,28 +21,38 @@ public class JiraCollectionService {
     this.json = json;
   }
 
-  @Transactional
-  public void synchronize() {
-    // 与配置修改共用锁，防止多个配置中心实例乱序覆盖采集范围。
+  record TargetsChanged() {}
+
+  // 提交后同步新目录，回滚后恢复预先撤下的目标。采集运行提交前也会重新同步。
+  @TransactionalEventListener(
+      classes = TargetsChanged.class,
+      phase = TransactionPhase.AFTER_COMPLETION)
+  @Transactional(propagation = Propagation.REQUIRES_NEW)
+  public void synchronizeTargets() {
+    // 与配置修改共用锁，防止多个配置中心实例乱序覆盖接单目标。
     jdbc.queryForObject(
         "SELECT id FROM codex_group_write_lock WHERE id=1 FOR UPDATE", Integer.class);
     var body = json.newObject();
-    var tasks = body.putArray("tasks");
-    for (var row :
-        jdbc.queryForList(
-            "SELECT t.id,t.name,t.group_id,s.id AS sop_id,s.name AS sop_name,s.jira_jql,s.jira_connection_id FROM codex_sop_task_definitions t JOIN codex_sop_sops s ON s.id=t.sop_id WHERE t.deleted=FALSE AND t.enabled=TRUE AND s.deleted=FALSE AND s.enabled=TRUE AND s.dispatch_mode='group' AND t.group_id=s.group_id AND s.jira_connection_id IS NOT NULL AND s.jira_jql IS NOT NULL")) {
-      var task =
-          tasks
-              .addObject()
-              .put("taskDefinitionId", row.get("id").toString())
-              .put("name", row.get("name").toString())
-              .put("sopId", row.get("sop_id").toString())
-              .put("sopName", row.get("sop_name").toString())
-              .put("groupId", row.get("group_id").toString());
-      task.putObject("jira")
-          .put("connectionId", row.get("jira_connection_id").toString())
-          .put("jql", row.get("jira_jql").toString());
-    }
-    gateway.post("/jira-polling", body);
+    var targets = body.putArray("targets");
+    var deleted = body.putArray("deleted");
+    // 停用也会从可选目标中消失，只有明确软删除的流程才能清理接单关系。
+    jdbc.query(
+        """
+        SELECT id,name,group_id,project_profile_id,deleted FROM codex_sop_sops
+        WHERE (enabled=TRUE OR deleted=TRUE) AND dispatch_mode='group'
+          AND group_id IS NOT NULL AND jira_jql IS NULL AND (project_mode IS NULL OR project_mode='business')
+        """,
+        row -> {
+          boolean removed = row.getBoolean("deleted");
+          var item =
+              (removed ? deleted : targets)
+                  .addObject()
+                  .put("sopId", row.getString("id"))
+                  .put("groupId", row.getString("group_id"));
+          if (!removed)
+            item.put("name", row.getString("name"))
+                .put("profileId", row.getString("project_profile_id"));
+        });
+    gateway.post("/jira-intake-targets", body);
   }
 }

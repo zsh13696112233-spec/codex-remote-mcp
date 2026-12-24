@@ -96,17 +96,27 @@ class ServiceConfigTests(unittest.TestCase):
         self.assertEqual(args.agent_id, 'registered-machine')
 
     def test_gateway_and_registry_use_file_defaults(self):
+        from project_runtime import intake_url
         from workflow_gateway import create_app
-        self.write({'machine_defaults': {
-            'cwd': str(self.path.parent), 'allow_write': True, 'allow_full_access': True,
-            'sidecar_token_template': str(self.path.parent / '{ip}-{port}.token')}})
+        self.write({
+            'intake_gateway_url': 'http://192.168.9.10:8080',
+            'machine_defaults': {
+                'cwd': str(self.path.parent), 'allow_write': True, 'allow_full_access': True,
+                'protocol': 'wss', 'token_env': 'TEST_AGENT_TOKEN',
+                'sidecar_token_template': str(self.path.parent / '{ip}-{port}.token'),
+            },
+        })
         with patch.dict(os.environ, {'CODEX_AGENT_SOURCE': 'file'}):
             registry = create_app(db_path=self.path.parent / 'runtime.db').state.gateway.registry
             group = registry.save_group({'name': '测试组'})['id']
-            machine = registry.save_agent({'ip': '192.0.2.2', 'port': 4500, 'groupId': group,
-                                           'capabilities': ['supervisor', 'executor']})
-            self.assertTrue(registry.configs()[machine['agentId']].allow_write)
-            self.assertTrue(registry.configs()[machine['agentId']].allow_full_access)
+            for role, ip in [('supervisor', '192.0.2.1'), ('executor', '192.0.2.2')]:
+                machine = registry.save_agent({'ip': ip, 'port': 4500, 'groupId': group, 'capabilities': [role]})
+                agent = registry.configs()[machine['agentId']]
+                self.assertTrue(agent.allow_write)
+                self.assertTrue(agent.allow_full_access)
+                self.assertEqual(agent.url, f'wss://{ip}:4500')
+            self.assertEqual(intake_url(config.setting('intake_gateway_url'), 'run-1'),
+                             'http://192.168.9.10:8080/internal/v1/intake/run-1')
 
     def test_removed_list_arguments_are_rejected(self):
         import io

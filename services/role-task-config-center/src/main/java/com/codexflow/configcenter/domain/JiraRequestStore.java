@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -19,6 +20,9 @@ public class JiraRequestStore {
   private final TaskScheduleStore schedules;
   private final DomainJsonMapper json;
   private final TaskLaunchStore launches;
+  private final ApplicationEventPublisher events;
+
+  public record Enqueued(String requestId) {}
 
   JiraRequestStore(
       JdbcTemplate jdbc,
@@ -26,13 +30,15 @@ public class JiraRequestStore {
       TaskDefinitionRepository tasks,
       TaskScheduleStore schedules,
       DomainJsonMapper json,
-      TaskLaunchStore launches) {
+      TaskLaunchStore launches,
+      ApplicationEventPublisher events) {
     this.jdbc = jdbc;
     this.runs = runs;
     this.tasks = tasks;
     this.schedules = schedules;
     this.json = json;
     this.launches = launches;
+    this.events = events;
   }
 
   private TaskDefinitionEntity lockTask(String taskId) {
@@ -174,6 +180,7 @@ public class JiraRequestStore {
         scheduleValue != null,
         now,
         now);
+    events.publishEvent(new Enqueued(id));
     return status(id);
   }
 
@@ -271,7 +278,15 @@ public class JiraRequestStore {
     checkWindow(r);
     ObjectNode frozen = (ObjectNode) requestSpec(r);
     frozen.remove("debugExecutorId");
-    if (!frozen.equals(spec(task))) throw new ConflictFailure("任务配置已变化，旧待办停止派发。");
+    ObjectNode current = spec(task);
+    // 升级前已入队的业务请求沿用当时冻结的资料版本。
+    if (frozen.has("projectProfile")
+        && "business".equals(frozen.at("/projectProfile/mode").asText())
+        && frozen.at("/projectProfile/id").equals(current.at("/jira/defaultProfileId"))) {
+      current.set("projectProfile", frozen.get("projectProfile"));
+      current.set("jira", frozen.get("jira"));
+    }
+    if (!frozen.equals(current)) throw new ConflictFailure("任务配置已变化，旧待办停止派发。");
     if (r.get("schedule_json") != null && !r.get("schedule_json").equals(schedule(task.id)))
       throw new ConflictFailure("定时配置已变化，旧待办停止派发。");
   }
@@ -325,10 +340,7 @@ public class JiraRequestStore {
         r.get("workflow_id") == null
             ? launches
                 .reserveBound(
-                    taskId,
-                    r.get("source").toString(),
-                    binding,
-                    requestSpec(r).path("debugExecutorId").asText(null))
+                    taskId, r.get("source").toString(), binding, (ObjectNode) requestSpec(r))
                 .prepared()
             : runs.getPrepared(r.get("workflow_id").toString());
     // 预约和建单可能跨过截止点。在事务内复核，超时则连同新运行一起回滚。

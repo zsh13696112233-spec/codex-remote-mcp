@@ -57,11 +57,6 @@ document.addEventListener('click',async event=>{
     if(state.page==='jira-accounts')await renderJiraAccounts();
   }catch(error){toast(error.message)}finally{button.disabled=false}
 });
-function jiraAccountOptions(group,id){
-  const choices=(state.jiraAccounts||[]).filter(a=>a.groupId===group&&a.enabled&&a.testStatus==='passed'&&a.executorAlias);
-  return '<option value="">请选择中央 Jira 账号</option>'+(id&&!choices.some(a=>a.id===id)?`<option value="${esc(id)}" selected disabled>原账号不可用，请重新选择</option>`:'')+choices.map(a=>`<option value="${esc(a.id)}" ${a.id===id?'selected':''}>${esc(a.name)}（${esc(a.username||'未获取登录名')}）</option>`).join('');
-}
-
 function jiraReminderStatus(s){
   const names={disabled:'未启用或账号已停用',outside:'当前不在生效时段',unconfigured:'未配置采集范围',available:'有任务，已重置提醒',unknown:'等待新的完整采集结果',waiting:'无任务，计时中',sending:'正在发送',failed:'通知失败，需修正配置'};
   const time=v=>v?new Date(v).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}):'暂无';

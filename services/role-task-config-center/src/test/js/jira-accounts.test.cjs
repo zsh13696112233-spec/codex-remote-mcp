@@ -5,6 +5,7 @@ const vm=require('node:vm');
 function fixture(){
   const content={innerHTML:'',className:''};
   const context=vm.createContext({state:{page:'jira-accounts',jiraAccounts:[]},groupState:{selected:'a'},URLSearchParams,document:{addEventListener(){}},$:()=>content,esc:x=>String(x??'').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;'),groupName:id=>id,api:async()=>({accounts:[]})});
+  vm.runInContext(fs.readFileSync('src/main/resources/static/jira-sop-options.js','utf8'),context);
   vm.runInContext(fs.readFileSync('src/main/resources/static/jira-accounts.js','utf8'),context);
   return {context,content,run:code=>vm.runInContext(code,context)};
 }

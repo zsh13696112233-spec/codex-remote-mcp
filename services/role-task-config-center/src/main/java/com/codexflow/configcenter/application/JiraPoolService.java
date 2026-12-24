@@ -1,11 +1,14 @@
 package com.codexflow.configcenter.application;
 
 import com.codexflow.configcenter.client.GatewayClient;
+import com.codexflow.configcenter.client.GatewayFailure;
 import com.codexflow.configcenter.domain.ConflictFailure;
 import com.codexflow.configcenter.domain.JiraRequestStore;
+import com.codexflow.configcenter.domain.NotFoundFailure;
 import com.codexflow.configcenter.domain.WorkflowRunStore;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.event.TransactionalEventListener;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ObjectNode;
 
@@ -48,6 +51,21 @@ public class JiraPoolService {
     ObjectNode value = requests.status(id);
     value.remove("spec");
     return value;
+  }
+
+  public JsonNode removeIssue(long id, String groupId, String sopId) {
+    if (id < 1) throw new IllegalArgumentException("工单池编号无效。");
+    java.util.UUID.fromString(groupId);
+    if (!sopId.isEmpty()) java.util.UUID.fromString(sopId);
+    try {
+      return gateway.delete("/jira-pool/" + id + "?groupId=" + groupId + "&sopId=" + sopId);
+    } catch (GatewayFailure error) {
+      throw switch (error.getStatusCode()) {
+        case 404 -> new NotFoundFailure("找不到工单池记录，请刷新后重试。");
+        case 409 -> new ConflictFailure("工单已被占用，暂不能删除。");
+        default -> new GatewayFailure(502, "无法确认删除结果，请刷新工单池核对。");
+      };
+    }
   }
 
   public JsonNode board(String group, Long before, String project, String task, String state) {
@@ -215,6 +233,12 @@ public class JiraPoolService {
     return java.net.URLEncoder.encode(value, java.nio.charset.StandardCharsets.UTF_8);
   }
 
+  // 包括钉钉消息关联在内的外层事务提交后才唤醒。队列满时由定时扫描接手。
+  @TransactionalEventListener
+  public void onEnqueued(JiraRequestStore.Enqueued event) {
+    worker.submit(event.requestId(), () -> advance(event.requestId(), true));
+  }
+
   @Scheduled(fixedDelay = 30_000)
   void tick() {
     worker.submit(
@@ -232,11 +256,15 @@ public class JiraPoolService {
   }
 
   void advance(String id) {
+    advance(id, false);
+  }
+
+  private void advance(String id, boolean newlyQueued) {
     boolean failed = false;
     try {
       // 一次最多用掉首次容量检查的空位；每领取下一单仍重新核验容量及截止时刻。
-      int remaining = Integer.MAX_VALUE;
-      while (remaining > 0) remaining = advanceOne(id, remaining);
+      int remaining = advanceOne(id, Integer.MAX_VALUE, newlyQueued);
+      while (remaining > 0) remaining = advanceOne(id, remaining, false);
     } catch (RuntimeException error) {
       failed = true;
       if (warnedRequests.add(id))
@@ -249,9 +277,11 @@ public class JiraPoolService {
     }
   }
 
-  private int advanceOne(String id, int budget) {
+  private int advanceOne(String id, int budget, boolean newlyQueued) {
     try {
       ObjectNode request = requests.status(id);
+      // 排队期间定时扫描可能已处理该请求，立即唤醒只负责首次尝试。
+      if (newlyQueued && !"pending".equals(request.path("state").asText())) return 0;
       String taskId = request.path("taskDefinitionId").asText();
       if (!request.hasNonNull("workflowId")) requests.validate(id, taskId);
       ObjectNode spec = (ObjectNode) request.path("spec");
@@ -264,7 +294,7 @@ public class JiraPoolService {
         return 0;
       }
       if (!state.equals("ready")) {
-        requests.state(id, "waiting", "等待独立采集更新工单池。");
+        requests.state(id, "waiting", "等待工单池准备派发。");
         return 0;
       }
       if (request.path("source").asText().equals("schedule")) requests.collectionReady(id);
@@ -274,13 +304,16 @@ public class JiraPoolService {
           requests.state(id, "empty", "没有待分配工单。");
           return 0;
         }
-        available =
-            gateway
-                .post(
-                    "/jira-capacity",
-                    spec.deepCopy().put("workflowId", java.util.UUID.randomUUID().toString()))
-                .path("capacity")
-                .asInt();
+        ObjectNode preview =
+            spec.deepCopy().put("workflowId", java.util.UUID.randomUUID().toString());
+        if (spec.path("jira").has("defaultProfileId")) {
+          if (!result.path("projectProfile").isObject()) {
+            requests.state(id, "waiting", "等待可领取的工单。");
+            return 0;
+          }
+          WorkflowRunStore.applyIssueProfile(preview, result.path("projectProfile"));
+        }
+        available = gateway.post("/jira-capacity", preview).path("capacity").asInt();
         if (available <= 0) {
           requests.state(
               id,

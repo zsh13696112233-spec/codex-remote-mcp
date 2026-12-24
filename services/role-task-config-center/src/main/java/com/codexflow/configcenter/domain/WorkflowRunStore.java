@@ -41,12 +41,16 @@ public class WorkflowRunStore {
 
   @Transactional
   public PreparedRun prepareLatest(String taskId, String triggerSource) {
-    return prepareBound(taskId, triggerSource, null, null);
+    return prepareBound(taskId, triggerSource, null, null, null);
   }
 
   @Transactional
   public PreparedRun prepareBound(
-      String taskId, String triggerSource, ObjectNode binding, String debugExecutorId) {
+      String taskId,
+      String triggerSource,
+      ObjectNode binding,
+      String debugExecutorId,
+      ObjectNode dispatchSpec) {
     if (!java.util.Set.of("web", "schedule", "dingtalk").contains(triggerSource))
       throw new IllegalArgumentException("运行来源无效。");
     TaskDefinitionEntity task = findTask(taskId, false);
@@ -56,12 +60,30 @@ public class WorkflowRunStore {
     String groupName = groups.require(task.groupId);
     GroupService.same(task.groupId, task.sop.groupId);
     for (SopStepEntity step : task.sop.steps) GroupService.same(task.groupId, step.role.groupId);
-    ObjectNode payload = workflowPayload(task, workflowId, debugExecutorId != null);
+    ObjectNode payload =
+        dispatchSpec == null
+            ? workflowPayload(task, workflowId, debugExecutorId != null, usesPool(task))
+            : dispatchSpec.deepCopy().put("workflowId", workflowId);
     if (debugExecutorId != null) selectDebugExecutor(payload, debugExecutorId);
+    if (payload.path("jira").has("defaultProfileId")) {
+      if (binding == null || !binding.path("projectProfile").isObject())
+        throw new ConflictFailure("请先领取已挂载资料的工单。");
+      binding = binding.deepCopy();
+      applyIssueProfile(payload, binding.path("projectProfile"));
+      binding.remove("projectProfile");
+    }
     if (binding != null) payload.set("jiraReservation", binding.deepCopy());
     ObjectNode snapshot = taskSnapshot(task, payload);
     snapshot.put("groupName", groupName);
     return persistPrepared(task, null, payload, snapshot, triggerSource);
+  }
+
+  /** 容量预览和正式预约使用相同格式，运行仅持久化实际预约的版本。 */
+  public static void applyIssueProfile(ObjectNode spec, JsonNode profile) {
+    spec.set("projectProfile", profile.deepCopy());
+    spec.putObject("jira")
+        .put("source", "sop")
+        .put("connectionId", profile.path("revision").asText());
   }
 
   void selectDebugExecutor(ObjectNode spec, String id) {
@@ -85,9 +107,12 @@ public class WorkflowRunStore {
     payload.put("workflowId", workflowId);
 
     if (payload.path("jira").isObject()) {
-      groups.requireJira(payload.path("jira").path("connectionId").asText(), source.groupId);
+      if (!"sop".equals(payload.at("/jira/source").asText()))
+        groups.requireJira(payload.path("jira").path("connectionId").asText(), source.groupId);
       payload.put("jiraRetryOf", sourceWorkflowId);
     }
+    // 按历史快照重试保留当时的直接执行方式。
+    payload.remove("requireUnassignedSop");
     if (!payload.has("resultProtocolVersion")) payload.put("resultProtocolVersion", 1);
     payload.put("taskDefinitionId", source.taskDefinition.id);
     ObjectNode snapshot = (ObjectNode) json.read(source.snapshotJson);
@@ -129,9 +154,14 @@ public class WorkflowRunStore {
   @Transactional(readOnly = true)
   public ObjectNode jiraSchedulingSpec(String taskId) {
     TaskDefinitionEntity task = findTask(taskId, false);
-    return task.sop.jiraJql == null
-        ? null
-        : workflowPayload(task, UUID.randomUUID().toString(), false);
+    boolean pool = usesPool(task);
+    return pool || task.sop.jiraJql != null
+        ? workflowPayload(task, UUID.randomUUID().toString(), false, pool)
+        : null;
+  }
+
+  private boolean usesPool(TaskDefinitionEntity task) {
+    return task.usesIssuePool() || groups.autoReceives(task.sop);
   }
 
   /** 同批新运行自带任务归属，不互相等待升级登记；真正缺少归属的旧快照仍须先登记。 */
@@ -382,7 +412,7 @@ public class WorkflowRunStore {
 
   /** 将任务定义及其 SOP 步骤转换为工作流网关请求载荷。 */
   private ObjectNode workflowPayload(
-      TaskDefinitionEntity task, String workflowId, boolean selectedExecutor) {
+      TaskDefinitionEntity task, String workflowId, boolean selectedExecutor, boolean pool) {
     if (task.sop.steps.isEmpty()) {
       throw new ConflictFailure("所选 SOP 没有可执行步骤，请先编辑并保存 SOP。");
     }
@@ -392,12 +422,29 @@ public class WorkflowRunStore {
     root.put("taskDefinitionId", task.id);
     root.put("sopId", task.sop.id);
     root.put("sopName", task.sop.name);
-    if (task.sop.jiraJql != null) {
+    if (pool) {
+      if (!task.sop.acceptsIssues()) throw new ConflictFailure("该工作流不能领取工单，请检查任务配置。");
+      root.put("jiraDeliveryVersion", 3);
+      root.putObject("jira")
+          .put("source", "sop")
+          .put("defaultProfileId", task.sop.projectProfileId);
+    } else if (task.sop.projectProfileId != null) {
+      var profile = groups.requireProfile(task.sop.projectProfileId, task.groupId);
+      String revision = profile.path("revision").asText();
+      root.putObject("projectProfile")
+          .put("id", task.sop.projectProfileId)
+          .put("revision", revision)
+          .put("mode", task.sop.projectMode)
+          .put("workingDirectory", profile.path("workingDirectory").asText());
+    } else if (task.sop.jiraJql != null) {
       root.put("jiraDeliveryVersion", 3);
       groups.requireJira(task.sop.jiraConnectionId, task.groupId);
       root.putObject("jira")
           .put("jql", task.sop.jiraJql)
           .put("connectionId", task.sop.jiraConnectionId);
+    } else if (task.sop.acceptsIssues()) {
+      // 第一次采集可能在启动预览和网关落库之间完成。
+      root.put("requireUnassignedSop", true);
     }
     root.put("groupId", task.groupId);
     root.put("name", task.name);
@@ -466,7 +513,7 @@ public class WorkflowRunStore {
 
   /** 生成包含任务、SOP 和实际提交载荷的不可变运行快照。 */
   private ObjectNode taskSnapshot(TaskDefinitionEntity task, ObjectNode submitted) {
-    ObjectNode snapshot = json.task(task);
+    ObjectNode snapshot = json.task(task, "sop".equals(submitted.at("/jira/source").asText()));
     snapshot.put("workflowId", submitted.path("workflowId").asText());
     snapshot.set(
         "blockedNotification", blockedNotifications.freezeGroup(task.blockedNotificationGroupId));

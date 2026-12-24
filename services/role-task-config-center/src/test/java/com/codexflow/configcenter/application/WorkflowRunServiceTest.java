@@ -10,6 +10,7 @@ import static org.mockito.Mockito.when;
 import com.codexflow.configcenter.client.GatewayClient;
 import com.codexflow.configcenter.client.GatewayFailure;
 import com.codexflow.configcenter.domain.ConflictFailure;
+import com.codexflow.configcenter.domain.JiraCollectionService;
 import com.codexflow.configcenter.domain.PreparedRun;
 import com.codexflow.configcenter.domain.TaskLaunchStore;
 import com.codexflow.configcenter.domain.WorkflowRunStore;
@@ -29,6 +30,7 @@ class WorkflowRunServiceTest {
   private WorkflowRunStore store;
   private TaskLaunchStore launches;
   private GatewayClient gateway;
+  private final JiraCollectionService collections = mock(JiraCollectionService.class);
   private WorkflowRunService service;
   private PreparedRun prepared;
 
@@ -313,7 +315,11 @@ class WorkflowRunServiceTest {
     assertThat(service.recoverSubmission(WORKFLOW_ID)).isTrue();
     var restarted =
         new WorkflowRunService(
-            store, launches, gateway, mock(DingTalkProactiveNotificationService.class));
+            store,
+            launches,
+            gateway,
+            collections,
+            mock(DingTalkProactiveNotificationService.class));
     assertThat(restarted.recoverSubmission(WORKFLOW_ID)).isTrue();
   }
 
@@ -336,10 +342,35 @@ class WorkflowRunServiceTest {
     gateway = mock(GatewayClient.class);
     service =
         new WorkflowRunService(
-            store, launches, gateway, mock(DingTalkProactiveNotificationService.class));
+            store,
+            launches,
+            gateway,
+            collections,
+            mock(DingTalkProactiveNotificationService.class));
     prepared =
         new PreparedRun(
             WORKFLOW_ID, objectMapper.createObjectNode().put("workflowId", WORKFLOW_ID));
+  }
+
+  @Test
+  void collectorRefreshesTargetsBeforeSubmitAndRecovery() {
+    prepared.payload().putObject("projectProfile").put("mode", "collector");
+    when(store.getPrepared(WORKFLOW_ID)).thenReturn(prepared);
+    var accepted = objectMapper.createObjectNode().put("status", "queued");
+    when(gateway.post("/workflows", prepared.payload())).thenReturn(accepted);
+    when(store.recordGatewayStatus(WORKFLOW_ID, accepted, "queued"))
+        .thenReturn(objectMapper.createObjectNode());
+    org.mockito.Mockito.doThrow(new GatewayFailure(502, "offline"))
+        .doNothing()
+        .when(collections)
+        .synchronizeTargets();
+    when(gateway.get("/workflows/" + WORKFLOW_ID)).thenThrow(new GatewayFailure(404, "missing"));
+    assertThatThrownBy(() -> service.submitPrepared(prepared)).isInstanceOf(GatewayFailure.class);
+    verify(gateway, never()).post("/workflows", prepared.payload());
+    assertThat(service.recoverSubmission(WORKFLOW_ID)).isTrue();
+    var order = org.mockito.Mockito.inOrder(collections, gateway);
+    order.verify(collections, org.mockito.Mockito.times(2)).synchronizeTargets();
+    order.verify(gateway).post("/workflows", prepared.payload());
   }
 
   @Test

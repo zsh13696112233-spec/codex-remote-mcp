@@ -82,6 +82,37 @@ class SopReasoningEffortTest extends GroupedFixtureSupport {
   }
 
   @Test
+  void astra63CanBeInheritedOrSelectedPerStep() {
+    tools.jackson.databind.node.ObjectNode body = json.valueToTree(request(null, null));
+    body.put("defaultStepModel", "gpt-6.3-astra");
+    body.remove("supervisorAgentId");
+    var step = (tools.jackson.databind.node.ObjectNode) body.path("steps").get(0);
+    step.remove("agentId");
+    String id = config.createSop(json.treeToValue(body, SopSaveRequest.class)).path("id").asText();
+    entities.flush();
+    entities.clear();
+    assertThat(config.getSop(id).path("steps").get(0).path("effectiveModel").asText())
+        .isEqualTo("gpt-6.3-astra");
+
+    body.put("defaultStepModel", "gpt-6.1-sol").put("defaultStepReasoningEffort", "high");
+    step.put("modelOverride", "gpt-6.3-astra").put("reasoningEffortOverride", "none");
+    config.updateSop(id, json.treeToValue(body, SopSaveRequest.class));
+    entities.flush();
+    entities.clear();
+    var steps = config.getSop(id).path("steps");
+    assertThat(steps.size()).isEqualTo(1);
+    assertThat(steps.get(0).path("modelOverride").asText()).isEqualTo("gpt-6.3-astra");
+    String task =
+        config
+            .createTask(grouped(new TaskDefinitionSaveRequest("模型测试", "目标", id, null, true)))
+            .path("id")
+            .asText();
+    var node = runs.prepareLatest(task).payload().path("nodes").get(0);
+    assertThat(node.path("model").asText()).isEqualTo("gpt-6.3-astra");
+    assertThat(node.path("reasoningEffort").asText()).isEqualTo("none");
+  }
+
+  @Test
   void persistsInheritanceOverrideAndImmutableRetry() {
     catalog();
     String sop = config.createSop(request("high", null)).path("id").asText();

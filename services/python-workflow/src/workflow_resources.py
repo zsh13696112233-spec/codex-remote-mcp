@@ -158,6 +158,21 @@ def release_if_stopped(db: sqlite3.Connection, workflow_id: str) -> bool:
         if changed:
             db.execute("UPDATE workflows SET state_version=state_version+1 WHERE workflow_id=?", (workflow_id,))
         return False
+    if db.execute("SELECT 1 FROM project_runtime WHERE workflow_id=? AND cleaned=0",(workflow_id,)).fetchone():
+        return False
+    # 启动/复核中断时，仍未确认的项目工单须能由下一轮重新领取。
+    if workflow['status'] in ('failed', 'cancelled'):
+        row = db.execute("""SELECT w.spec_json,w.spec_zlib FROM jira_pool_items p
+            JOIN jira_collections c USING(request_id) JOIN workflows w USING(workflow_id)
+            JOIN jira_issue_claims claim ON claim.workflow_id=w.workflow_id
+            LEFT JOIN project_runtime r ON r.workflow_id=w.workflow_id
+            WHERE p.workflow_id=? AND p.state='bound' AND json_extract(c.config_json,'$.source')='sop'
+            AND r.review IS NULL""",
+            (workflow_id,)).fetchone()
+        if row:
+            from project_runtime import update_candidate
+            from workflow_allocation import decode
+            update_candidate(db,decode(row),False)
     changed = db.execute("DELETE FROM workflow_machine_claims WHERE workflow_id=?", (workflow_id,)).rowcount
     if changed:
         db.execute("UPDATE workflows SET state_version=state_version+1 WHERE workflow_id=?", (workflow_id,))

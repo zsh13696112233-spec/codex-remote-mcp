@@ -3,6 +3,7 @@ package com.codexflow.configcenter.application;
 import com.codexflow.configcenter.client.GatewayClient;
 import com.codexflow.configcenter.client.GatewayFailure;
 import com.codexflow.configcenter.domain.ConflictFailure;
+import com.codexflow.configcenter.domain.JiraCollectionService;
 import com.codexflow.configcenter.domain.PreparedRun;
 import com.codexflow.configcenter.domain.TaskLaunchStore;
 import com.codexflow.configcenter.domain.WorkflowRunStore;
@@ -36,6 +37,7 @@ public class WorkflowRunService {
   private org.springframework.beans.factory.ObjectProvider<JiraPoolService> jiraPool;
 
   private final WorkflowRunStore store;
+  private final JiraCollectionService collections;
   private final TaskLaunchStore launches;
   private final GatewayClient gateway;
   private final DingTalkProactiveNotificationService dingtalkNotifications;
@@ -45,10 +47,12 @@ public class WorkflowRunService {
       WorkflowRunStore store,
       TaskLaunchStore launches,
       GatewayClient gateway,
+      JiraCollectionService collections,
       DingTalkProactiveNotificationService dingtalkNotifications) {
     this.store = store;
     this.launches = launches;
     this.gateway = gateway;
+    this.collections = collections;
     this.dingtalkNotifications = dingtalkNotifications;
   }
 
@@ -79,7 +83,10 @@ public class WorkflowRunService {
   /** 没有空闲机器时先等待资源，不执行原有检查脚本。 */
   public boolean deferScheduledForResources(String taskId, String token) {
     ObjectNode preview = store.jiraSchedulingSpec(taskId);
-    if (preview == null || jiraCapacity(preview) > 0) return false;
+    // 按工单领取的任务在分发中心取得候选资料后才能检查实际目录。
+    if (preview == null
+        || preview.path("jira").has("defaultProfileId")
+        || jiraCapacity(preview) > 0) return false;
     launches.deferSchedule(taskId, token);
     return true;
   }
@@ -375,6 +382,9 @@ public class WorkflowRunService {
         }
         payload = payload.deepCopy();
         payload.put("taskDefinitionId", taskId);
+      }
+      if ("collector".equals(payload.at("/projectProfile/mode").asText())) {
+        collections.synchronizeTargets();
       }
       JsonNode response = gateway.post("/workflows", payload);
       if (taskId != null) store.markRuntimeScopes(List.of(prepared.workflowId()));

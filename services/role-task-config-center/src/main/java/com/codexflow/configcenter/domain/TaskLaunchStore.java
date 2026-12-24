@@ -46,11 +46,12 @@ public class TaskLaunchStore {
       String taskId, String triggerSource, String dispatchToken, String debugExecutorId) {
     TaskDefinitionEntity task = requiredTaskForUpdate(taskId);
     validateStartable(task);
-    requireStartSlot(task);
-    PreparedRun prepared = workflowRuns.prepareBound(taskId, triggerSource, null, debugExecutorId);
+    requireStartSlot(task, task.consumesIssues());
+    PreparedRun prepared =
+        workflowRuns.prepareBound(taskId, triggerSource, null, debugExecutorId, null);
     if ("schedule".equals(triggerSource))
       schedules.consumeDispatch(taskId, dispatchToken, prepared.workflowId());
-    if (task.sop.jiraJql == null) task.activeWorkflowId = prepared.workflowId();
+    if (!task.consumesIssues()) task.activeWorkflowId = prepared.workflowId();
     tasks.saveAndFlush(task);
     return new LaunchReservation(task.id, prepared, task.notifyDingTalk);
   }
@@ -60,13 +61,18 @@ public class TaskLaunchStore {
       String taskId,
       String source,
       tools.jackson.databind.node.ObjectNode binding,
-      String debugExecutorId) {
+      tools.jackson.databind.node.ObjectNode dispatchSpec) {
     TaskDefinitionEntity task = requiredTaskForUpdate(taskId);
     validateStartable(task);
-    requireStartSlot(task);
+    requireStartSlot(task, true);
     return new LaunchReservation(
         task.id,
-        workflowRuns.prepareBound(taskId, source, binding, debugExecutorId),
+        workflowRuns.prepareBound(
+            taskId,
+            source,
+            binding,
+            dispatchSpec.path("debugExecutorId").asText(null),
+            dispatchSpec),
         task.notifyDingTalk);
   }
 
@@ -75,8 +81,8 @@ public class TaskLaunchStore {
     if (count < 1 || count > 100) throw new IllegalArgumentException("批次数量无效。");
     TaskDefinitionEntity task = requiredTaskForUpdate(taskId);
     validateStartable(task);
-    if (task.sop.jiraJql == null) throw new ConflictFailure("任务已关闭 Jira 批量领取，请等待下一次定时触发。");
-    requireStartSlot(task);
+    if (!task.consumesIssues()) throw new ConflictFailure("任务已关闭 Jira 批量领取，请等待下一次定时触发。");
+    requireStartSlot(task, task.consumesIssues());
     schedules.requireEnabled(taskId, token);
     var result = new java.util.ArrayList<LaunchReservation>();
     for (int i = 0; i < count; i++)
@@ -175,8 +181,8 @@ public class TaskLaunchStore {
     }
   }
 
-  private void requireStartSlot(TaskDefinitionEntity task) {
-    if (task.sop.jiraJql == null) {
+  private void requireStartSlot(TaskDefinitionEntity task, boolean parallel) {
+    if (!parallel) {
       requireIdle(task);
       for (String id : runs.activeHistoryIds(task.id))
         if (isParallelRun(task.id, id)) throw new ConflictFailure("当前任务仍有 Jira 运行，请等待完成。");

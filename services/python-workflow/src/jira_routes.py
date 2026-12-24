@@ -51,7 +51,7 @@ async def jira_capacity(request):
         for key, row in rows.items():
             agent = gateway.registry.config_from_row(key, row)
             if (key in claims or row["test_status"] != "passed" or not agent.enabled
-                    or not compatible_agent(agent) or "supervisor" not in agent.capabilities):
+                    or (not spec.get("projectProfile") and not compatible_agent(agent)) or "supervisor" not in agent.capabilities):
                 continue
             if agent.orchestration_mode == "remote_sidecar":
                 state = await _database_call(gateway.store.sidecar_status, key, timeout_sec=SIDECAR_LEASE_TIMEOUT_SEC)
@@ -82,10 +82,58 @@ async def jira_capacity(request):
         return _internal_error_response(error)
 
 
+async def project_profile_edit_token(request):
+    from project_profiles import edit_token
+    from workflow_gateway import _database_call, _internal_error_response
+    if not request.client or request.client.host not in ('127.0.0.1', '::1'):
+        return JSONResponse({'error': '编辑凭据请通过本机配置中心访问。'}, status_code=403)
+    try:
+        result = await _database_call(edit_token, request.app.state.gateway.store,
+                                      request.path_params['identifier'], await request.json())
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+    except (ValueError, RuntimeError) as error:
+        return _internal_error_response(error)
+
+
+async def issue_sop_bindings(request):
+    from project_intake import issue_sops
+    from workflow_gateway import _database_call
+    result = await _database_call(issue_sops, request.app.state.gateway.store)
+    return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
+
+async def withdraw_intake_target(request):
+    from project_intake import withdraw_target
+    from workflow_gateway import _database_call, _internal_error_response
+    try:
+        return JSONResponse(await _database_call(withdraw_target, request.app.state.gateway.store, await request.json()))
+    except (ValueError, RuntimeError) as error:
+        return _internal_error_response(error)
+
+
+async def project_profiles(request):
+    from project_profiles import manage
+    from workflow_gateway import _database_call, _internal_error_response
+    try:
+        result = await _database_call(manage, request.app.state.gateway.store, request.method,
+            request.path_params.get('identifier'), request.query_params.get('groupId'),
+            None if request.method == 'GET' else await request.json())
+        return JSONResponse(result)
+    except (ValueError, RuntimeError) as error:
+        return _internal_error_response(error)
+
+
 def jira_routes():
-    return [Route('/jira-statistics', jira_statistics, methods=['GET']),
+    from project_intake import intake_route
+    return [Route('/internal/v1/intake/{workflow_id}',intake_route,methods=['GET','POST']),
+            Route('/jira-issue-sops', issue_sop_bindings, methods=['GET']),
+            Route('/project-profiles', project_profiles, methods=['GET','POST']),
+            Route('/project-profiles/{identifier}', project_profiles, methods=['GET','PUT']),
+            Route('/project-profiles/{identifier}/edit-token', project_profile_edit_token, methods=['POST']),
+            Route('/jira-statistics', jira_statistics, methods=['GET']),
             Route('/jira-statistics/items', jira_statistics, methods=['GET']),
-            Route('/jira-polling', jira_polling, methods=['POST']),
+            Route('/jira-intake-targets', jira_intake_targets, methods=['POST']),
+            Route('/jira-intake-targets/withdraw', withdraw_intake_target, methods=['POST']),
             Route('/jira-accounts', jira_accounts, methods=['GET', 'POST']),
             Route('/jira-accounts/{account_id}', jira_accounts, methods=['GET', 'PUT', 'DELETE']),
             Route('/jira-accounts/{account_id}/collection-status', jira_collection_status, methods=['GET']),
@@ -96,6 +144,7 @@ def jira_routes():
             Route('/jira-collections/{request_id}', jira_collection, methods=['GET', 'DELETE']),
             Route('/jira-reservations', jira_reservation, methods=['POST']),
             Route('/jira-pool', jira_pool_board, methods=['GET']),
+            Route('/jira-pool/{item_id:int}', jira_pool_remove, methods=['DELETE']),
             Route("/internal/v1/workflows/{workflow_id}/jira", internal_jira, methods=["GET", "POST"]),
             Route("/jira-runs", jira_runs, methods=["GET"]),
             Route("/jira-runs/{workflow_id}", jira_run_detail, methods=["GET"]),
@@ -142,6 +191,17 @@ async def jira_reservation(request):
         return JSONResponse({'reservation': value})
     except (ValueError, KeyError, TypeError, RuntimeError) as error:
         return _internal_error_response(ValueError('预约请求无效。') if isinstance(error, (KeyError, TypeError)) else error)
+
+
+async def jira_pool_remove(request):
+    from workflow_gateway import _database_call, _internal_error_response
+    from jira_pool import remove_issue
+    try:
+        return JSONResponse(await _database_call(remove_issue, request.app.state.gateway.store,
+            request.path_params['item_id'], request.query_params.get('groupId', ''),
+            request.query_params.get('sopId', '')))
+    except (ValueError, LookupError, RuntimeError) as error:
+        return _internal_error_response(error)
 
 
 async def jira_pool_board(request):
@@ -203,13 +263,13 @@ async def jira_accounts(request):
         return _internal_error_response(error)
 
 
-async def jira_polling(request):
+async def jira_intake_targets(request):
     from workflow_gateway import _database_call, _internal_error_response
-    from jira_pool import sync_polling
+    from project_intake import sync_targets
     try:
-        return JSONResponse(await _database_call(sync_polling, request.app.state.gateway.store, await request.json()))
-    except (ValueError, KeyError, TypeError, AttributeError, RuntimeError) as error:
-        return _internal_error_response(ValueError('采集任务配置无效。') if isinstance(error, (KeyError, TypeError, AttributeError)) else error)
+        return JSONResponse(await _database_call(sync_targets, request.app.state.gateway.store, await request.json()))
+    except (ValueError, RuntimeError) as error:
+        return _internal_error_response(error)
 
 
 async def jira_statistics(request):

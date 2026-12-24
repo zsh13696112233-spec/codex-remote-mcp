@@ -7,7 +7,6 @@ from unittest.mock import patch
 
 import jira_accounts as accounts
 from jira_http import JiraClient, JiraHttpError, people
-from jira_pool import request_collection, collection, collect_sync, reserve, verify_issue
 from workflow_store import WorkflowStore
 
 
@@ -98,7 +97,10 @@ class AccountsTests(unittest.TestCase):
 
     def test_pending_source_prevents_delete(self):
         row = self.passed()
-        request_collection(self.store, dict(requestId=str(uuid.uuid4()), taskDefinitionId=str(uuid.uuid4()), groupId=self.group, source='web', jira={'jql': 'project=TEST', 'connectionId': row['id']}))
+        with self.store._connect() as db:
+            db.execute("""INSERT INTO jira_collections(request_id,task_id,group_id,name,source,config_json,state,created_at)
+                VALUES ('old','task',?,'旧派发','web',?,'waiting','2026-01-01')""",
+                (self.group, json.dumps({'jql': 'project=TEST', 'connectionId': row['id']})))
         with self.assertRaises(accounts.AccountConflict): accounts.delete(self.store, row['id'], row['version'])
 
     def test_failed_test_keeps_identity(self):

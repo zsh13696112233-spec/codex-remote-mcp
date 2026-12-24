@@ -740,6 +740,18 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             raise ValueError("等待策略仅支持半自动流程。")
         from workflow_jira import normalize_config
         jira = normalize_config(value.get("jira"))
+        profile = value.get("projectProfile")
+        if profile is not None:
+            if (not grouped or not task_id or not isinstance(profile,dict) or set(profile) != {'id', 'mode', 'revision', 'workingDirectory'}
+                    or not isinstance(profile['id'], str)
+                    or profile['mode'] not in ('standard', 'business', 'collector') or not isinstance(profile['revision'],str)
+                    or not isinstance(profile['workingDirectory'],str) or len(profile['workingDirectory']) > 1000):
+                raise ValueError("项目资料快照无效。")
+            if (profile['mode']=='business' and jira!={'source':'sop','connectionId':profile['revision']}
+                    or profile['mode'] != 'business' and jira is not None):
+                raise ValueError("项目运行用途与 Jira 配置不符。")
+        elif jira and jira.get('source')=='sop':
+            raise ValueError("缺少项目资料快照。")
         if jira and not grouped:
             raise ValueError("监督机统一领取 Jira 仅支持按组调度。")
         delivery_version = value.get("jiraDeliveryVersion", 1)
@@ -768,8 +780,13 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
             raise ValueError("Jira 重试来源无效。")
         from jira_sop import identity
         sop_id, sop_name = identity(value)
+        if "requireUnassignedSop" in value and (value["requireUnassignedSop"] is not True
+                or not grouped or not sop_id or jira or profile):
+            raise ValueError("仅未挂载资料的分组流程可要求直接执行。")
         return {
+            **({"requireUnassignedSop": True} if value.get("requireUnassignedSop") else {}),
             **({"sopId": sop_id, "sopName": sop_name} if sop_id else {}),
+            **({"projectProfile":profile} if profile else {}),
             **({"jira": jira, "jiraDeliveryVersion": delivery_version} if jira else {}),
             **({"jiraReservation": binding} if binding else {}),
             **({"jiraRetryOf": retry_of} if retry_of else {}),
@@ -833,6 +850,10 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
         )
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if spec.get("requireUnassignedSop") and connection.execute(
+                    "SELECT 1 FROM project_issue_sops WHERE group_id=? AND sop_id=?",
+                    (spec["groupId"], spec["sopId"])).fetchone():
+                raise ValueError("流程已转为自动接单，请按最新配置重新运行。")
             from mcp_store import ensure_available
             if not grouped:
                 ensure_available(connection, [spec["supervisorAgentId"], *(node["agentId"] for node in spec["nodes"])])
@@ -888,6 +909,15 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 )
             except sqlite3.IntegrityError as error:
                 raise ValueError(f"工作流已存在：{spec['workflowId']}") from error
+            if spec.get('projectProfile'):
+                from project_profiles import frozen
+                profile = spec['projectProfile']
+                profile_version = frozen(connection, profile['revision'], spec['groupId'])
+                if profile['mode'] != 'standard':
+                    from project_profiles import require_jira
+                    require_jira(profile_version)
+                if (profile_version['profile_id'], profile_version['cwd']) != (profile['id'], profile['workingDirectory']):
+                    raise ValueError('资料编号或工程目录与冻结版本不符。')
             if grouped:
                 connection.execute("INSERT INTO workflow_allocations(workflow_id,group_id) VALUES(?,?)", (spec["workflowId"], spec["groupId"]))
             if spec.get("jira"):
@@ -3060,7 +3090,7 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
 
             original_prompt = row["original_prompt"] or row["prompt"]
             from workflow_jira import node_instruction
-            jira_instruction = node_instruction(connection, workflow_id)
+            jira_instruction = node_instruction(connection, workflow_id, spec)
             revision_rows = connection.execute(
                 """
                 SELECT retry_ordinal, instruction
@@ -3395,13 +3425,20 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 from workflow_outcomes import validate
                 try:
                     jira = connection.execute("SELECT issue_key FROM workflow_jira_runs WHERE workflow_id=?", (workflow_id,)).fetchone()
-                    outcome = validate(snapshot.get("businessResult"), workflow["result_protocol_version"], jira=jira is not None, delivery_version=self.get_spec(workflow_id).get("jiraDeliveryVersion", 1))
+                    spec = self.get_spec(workflow_id)
+                    outcome = validate(snapshot.get("businessResult"), workflow["result_protocol_version"], jira=jira is not None, delivery_version=spec.get("jiraDeliveryVersion", 1))
                     if jira is not None and outcome["jiraComment"]["issueKey"].strip() != jira["issue_key"]:
                         raise ValueError("步骤返回的工单与本轮领取编号不一致。")
                 except (ValueError, TypeError, KeyError):
                     outcome = None
                     status = "failed"
                     snapshot = {**snapshot, "error": "步骤业务结果格式无效。"}
+                if outcome is not None and spec.get("projectProfile"):
+                    from project_intake import completion_error
+                    error = completion_error(connection, spec, node_id, outcome["outcome"])
+                    if error:
+                        status, outcome = "failed", None
+                        snapshot = {**snapshot, "error":error}
                 if outcome is not None:
                     if jira is not None:
                         delivery = outcome["jiraDelivery"]
@@ -3957,13 +3994,17 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
 
     def event_attempt(self, workflow_id: str, node_id: str, turn_id: str) -> int | None:
         with self._connect() as connection:
-            row = connection.execute(
-                "SELECT attempt_count AS number FROM workflow_nodes WHERE workflow_id=? AND node_id=? AND turn_id=? "
-                "UNION ALL SELECT attempt_number AS number FROM workflow_node_attempts "
-                "WHERE workflow_id=? AND node_id=? AND turn_id=? LIMIT 1",
-                (workflow_id, node_id, turn_id, workflow_id, node_id, turn_id),
-            ).fetchone()
-            return int(row["number"]) if row else None
+            return self._event_attempt(connection, workflow_id, node_id, turn_id)
+
+    @staticmethod
+    def _event_attempt(connection: sqlite3.Connection, workflow_id: str, node_id: str, turn_id: str) -> int | None:
+        row = connection.execute(
+            "SELECT attempt_count AS number FROM workflow_nodes WHERE workflow_id=? AND node_id=? AND turn_id=? "
+            "UNION ALL SELECT attempt_number AS number FROM workflow_node_attempts "
+            "WHERE workflow_id=? AND node_id=? AND turn_id=? LIMIT 1",
+            (workflow_id, node_id, turn_id, workflow_id, node_id, turn_id),
+        ).fetchone()
+        return int(row["number"]) if row else None
 
     def add_events(
         self,
@@ -3980,24 +4021,24 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                 workflow_ids = {str(event["workflow_id"]) for event in events}
                 if len(workflow_ids) != 1:
                     raise ValueError("Sidecar 事件批次只能属于一个工作流。")
+                workflow_id = next(iter(workflow_ids))
                 self._validate_sidecar_access_with_connection(
                     connection,
                     sidecar_supervisor_id,
-                    next(iter(workflow_ids)),
+                    workflow_id,
                     lease_token=lease_token,
                     require_lease=True,
                 )
-                for event in events:
-                    node_id = event.get("node_id")
-                    if node_id is None:
-                        continue
+                for node_id in dict.fromkeys(str(e["node_id"]) for e in events if e.get("node_id") is not None):
                     node = connection.execute(
                         "SELECT 1 FROM workflow_nodes "
                         "WHERE workflow_id = ? AND node_id = ?",
-                        (str(event["workflow_id"]), str(node_id)),
+                        (workflow_id, node_id),
                     ).fetchone()
                     if node is None:
                         raise ValueError(f"找不到节点：{node_id}")
+            # 同一事务中轮次归属不变，未匹配也只查一次；下一批重新确认。
+            attempts: dict[tuple[str, str, str], int | None] = {}
             return [
                 self._add_event_with_connection(
                     connection,
@@ -4012,6 +4053,8 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
                         if event.get("external_event_id")
                         else None
                     ),
+                    sidecar_turn_id=event.get("turn_id") if sidecar_supervisor_id is not None else None,
+                    attempts=attempts,
                 )
                 for event in events
             ]
@@ -4026,25 +4069,24 @@ class WorkflowStore(InputImageStore, WaitStore, JiraStore):
         payload: dict[str, Any],
         created_at: str,
         external_event_id: str | None = None,
+        *,
+        sidecar_turn_id: str | None = None,
+        attempts: dict[tuple[str, str, str], int | None] | None = None,
     ) -> int:
-        if node_id and event_type.startswith("appserver."):
-            # 轮次匹配后才附加版本，避免迟到事件被归到返工的新尝试。
+        turn_id = sidecar_turn_id
+        if turn_id is None and node_id and event_type.startswith("appserver."):
             message = payload.get("message")
             params = message.get("params") if isinstance(message, dict) else None
             turn_id = params.get("turnId") if isinstance(params, dict) else None
-            row = connection.execute(
-                "SELECT attempt_count,turn_id FROM workflow_nodes WHERE workflow_id=? AND node_id=?",
-                (workflow_id, node_id),
-            ).fetchone()
-            if row and turn_id and row["turn_id"] == turn_id:
-                payload = {**payload, "attemptNumber": int(row["attempt_count"] or 0)}
-            elif turn_id:
-                historic = connection.execute(
-                    "SELECT attempt_number FROM workflow_node_attempts WHERE workflow_id=? AND node_id=? AND turn_id=?",
-                    (workflow_id, node_id, turn_id),
-                ).fetchone()
-                if historic:
-                    payload = {**payload, "attemptNumber": int(historic["attempt_number"])}
+        if node_id and isinstance(turn_id, str) and turn_id:
+            # 轮次匹配后才附加版本，避免迟到事件被归到返工的新尝试。
+            key = (workflow_id, node_id, turn_id)
+            if attempts is None:
+                attempts = {}
+            if key not in attempts:
+                attempts[key] = WorkflowStore._event_attempt(connection, *key)
+            if attempts[key] is not None:
+                payload = {**payload, "attemptNumber": attempts[key]}
         encoded = json.dumps(payload, ensure_ascii=False, default=str)
         if len(encoded) > EVENT_PAYLOAD_LIMIT:
             compact: dict[str, Any] = {"truncated": True}

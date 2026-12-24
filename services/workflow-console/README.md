@@ -41,33 +41,22 @@ Java 根包为 `com.codexflow.console`，Web 控制器、异常映射和
 启动前需要准备：
 
 1. Java 17 和 Maven 3.9 或更高版本。
-2. Python 工作流网关，默认地址为 `http://127.0.0.1:18080`。
+2. Python 工作流网关，默认地址为 `http://127.0.0.1:8080`。
 
 监控中心可以在网关暂时离线时启动，但查询任务和连接状态会提示不可用。
 
 ## 开发启动
 
-当前 `codex/test-environment` 分支默认使用测试端口 `18090` 和测试网关 `18080`，监听 `0.0.0.0`，支持可信内网访问；目录及启动方式见[独立测试环境](../../docs/TEST_ENVIRONMENT.zh-CN.md)。
+从仓库根目录进入 `services/workflow-console`，按环境选择启动命令。服务监听 `0.0.0.0`。已有 `mac` profile 同样启用 `dev`。
 
-本地开发统一使用 macOS 和 `mvnd`，以下命令在终端执行。
+| 环境 | 启动命令 | 监控中心 | Python 网关 |
+| --- | --- | --- | --- |
+| 正式（默认） | `mvnd spring-boot:run` | 8090 | 8080 |
+| 开发 | `mvnd spring-boot:run -Dspring-boot.run.profiles=dev` | 18090 | 18080 |
 
-从仓库根目录执行：
+在 macOS 的 VS Code 中选择“正式 · 监控中心 8090”时，前置任务运行 `scripts/stop_config_center.py 8090`。端口空闲时直接启动。已有监听时，只正常停止当前用户在本工程监控中心目录下以 `--spring.profiles.active=prod` 启动的监控中心主类或本模块 `target` 下的监控中心 JAR。进程归属不明、30 秒内未退出或端口被再次占用时，前置任务报错，不强制结束。指定其他 `SERVER_PORT` 时跳过检查。重启期间监控连接会短暂断开，网关继续执行工作流。
 
-```sh
-cd services/workflow-console
-
-export CODEX_GATEWAY_URL="http://127.0.0.1:18080"
-export SERVER_ADDRESS="0.0.0.0"
-export SERVER_PORT="18090"
-
-mvnd spring-boot:run
-```
-
-查看指定任务：
-
-```text
-http://192.168.9.97:18090/?workflowId=<workflowId>
-```
+例如，在开发环境打开 `http://127.0.0.1:18090/?workflowId=<workflowId>` 可查看指定任务。
 
 URL 没有 `workflowId` 时，页面只显示任务编号输入框，不展示全局任务列表。
 
@@ -76,17 +65,18 @@ URL 没有 `workflowId` 时，页面只显示任务编号输入框，不展示�
 ```sh
 mvnd package
 
-export CODEX_GATEWAY_URL="http://127.0.0.1:18080"
 java -jar target/workflow-console-0.1.0.jar
 ```
+
+运行开发环境的 JAR 时追加 `--spring.profiles.active=dev`。
 
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `SERVER_PORT` | `18090` | 服务端口 |
+| `SERVER_PORT` | `8090` | 服务端口 |
 | `SERVER_ADDRESS` | `0.0.0.0` | 监听地址 |
-| `CODEX_GATEWAY_URL` | `http://127.0.0.1:18080` | Python 网关地址 |
+| `CODEX_GATEWAY_URL` | `http://127.0.0.1:8080` | Python 网关地址 |
 
 ## 增量刷新
 

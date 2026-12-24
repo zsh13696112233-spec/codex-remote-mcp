@@ -3,7 +3,7 @@ const $=s=>document.querySelector(s);
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const uid=()=>`node-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,8)}`;
 const DEFAULT_EXPECTED_OUTPUT="完成本步骤，并返回清晰、完整且可验证的结果。";
-const MODELS=["gpt-6.1-sol","gpt-6-astra","gpt-6.2-sol","gpt-6.2-astra"];
+const MODELS=["gpt-6.1-sol","gpt-6-astra","gpt-6.2-sol","gpt-6.2-astra","gpt-6.3-astra"];
 function modelOptionsHtml(value) {
   const previous=value&&!MODELS.includes(value)?`<option value="${esc(value)}" selected disabled>${esc(value)}（已停用，请重新选择）</option>`:'';
   return previous+MODELS.map(m=>`<option value="${m}" ${value===m?'selected':''}>${m}</option>`).join('');
@@ -294,7 +294,7 @@ async function render({reload=true,refreshDraft=false}={}){
   if(state.page==="machines"){await renderMachines();return}
   renderGroupFilter();
   if(state.page==="groups"){await renderGroups();return}
-  if(state.page==="jira-accounts"){await renderJiraAccounts();return}
+  if(state.page==="project-profiles"){await renderProjectProfiles();return}
   if(state.page==="jira"){await renderJiraRuns();return}
   if(state.page==="runs"){await renderRunCatalog();return}
   if(state.page==="skills"){await renderSkills();return}
@@ -384,7 +384,40 @@ async function openTask(x={enabled:true}){
   finally{taskEditorLoading=false;setSyncWait(false)}
   showTaskForm(x);
 }
-function showTaskForm(x){const f=$("#taskForm");f.reset();f.id.value=x.id||"";f.name.value=x.name||"";f.objective.value=taskRequirements(x);f.additionalNotes.value="";f.sopId.innerHTML=state.sops.filter(s=>s.enabled||s.id===x.sopId).map(s=>`<option value="${s.id}" ${s.id===x.sopId?"selected":""}>${esc(s.name)}</option>`).join("");const selectedTarget=x.dingtalkTarget||state.dingtalkTargets.find(t=>t.id===x.dingtalkTargetId),selectedType=selectedTarget?.targetType||"NONE",typeInput=f.querySelector(`[name="dingtalkTargetType"][value="${selectedType}"]`);if(typeInput)typeInput.checked=true;syncTaskDingTalkTargetFields(f,x.dingtalkTargetId||"");f.blockedNotificationGroupId.innerHTML=blockedGroupOptions(x.blockedNotificationGroupId);f.blockedNotificationGroupId.value=x.blockedNotificationGroupId||"";f.notifyDingTalk.checked=x.notifyDingTalk===true;f.enabled.checked=x.enabled!==false;bindGroupForm(f,x,id=>{const old=f.sopId.value;f.sopId.innerHTML='<option value="">请选择同组 SOP</option>'+state.sops.filter(s=>s.groupId===id&&(s.enabled||s.id===x.sopId)).map(s=>`<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("");f.sopId.value=[...f.sopId.options].some(o=>o.value===old)?old:""});$("#taskDialog").showModal()}
+function showTaskForm(x){
+  const f=$("#taskForm");f.reset();
+  f.querySelector("h2").textContent="任务定义";
+  f.sopId.onchange=()=>{
+    const sop=state.sops.find(s=>s.id===f.sopId.value);
+    const hint=f.querySelector("[data-task-source]");
+    hint.textContent=taskSourceHint(sop);
+    hint.hidden=!hint.textContent;
+  };
+  f.id.value=x.id||"";f.name.value=x.name||"";f.objective.value=taskRequirements(x);f.additionalNotes.value="";const selectedTarget=x.dingtalkTarget||state.dingtalkTargets.find(t=>t.id===x.dingtalkTargetId),selectedType=selectedTarget?.targetType||"NONE",typeInput=f.querySelector(`[name="dingtalkTargetType"][value="${selectedType}"]`);if(typeInput)typeInput.checked=true;syncTaskDingTalkTargetFields(f,x.dingtalkTargetId||"");f.blockedNotificationGroupId.innerHTML=blockedGroupOptions(x.blockedNotificationGroupId);f.blockedNotificationGroupId.value=x.blockedNotificationGroupId||"";f.notifyDingTalk.checked=x.notifyDingTalk===true;f.enabled.checked=x.enabled!==false;
+  bindGroupForm(f,x,id=>{
+    const choices=taskSopChoices(x,id);
+    const label=x.legacyIssueTask&&id&&!choices.length?"本组暂无可用的 SOP":"请选择同组 SOP";
+    f.sopId.innerHTML=`<option value="">${label}</option>`+choices.map(s=>`<option value="${esc(s.id)}">${esc(s.name)}${s.projectMode==="collector"?"（采集）":""}</option>`).join("");
+    f.sopId.value=choices.some(s=>s.id===x.sopId)?x.sopId:"";
+    f.sopId.onchange();
+  });
+  $("#taskDialog").showModal();
+}
+function taskSourceHint(sop){
+  if(!sop)return "请选择同组 SOP。";
+  if(sop.projectMode==="collector")return "使用手动挂载的资料采集并分配工单。";
+  if(sop.jira)return "按原有 Jira 领取条件执行。";
+  if(sop.projectMode==="standard")return "使用原有项目资料直接执行。";
+  return "";
+}
+function taskSopChoices(task,groupId){
+  return state.sops.filter(s=>s.groupId===groupId&&(s.enabled||s.id===task.sopId)
+    &&(!task.legacyIssueTask||s.acceptsIssues));
+}
+function taskSavePath(form){
+  if(form.id.value)return "/api/task-definitions/"+form.id.value;
+  return "/api/task-definitions";
+}
 
 function blankSop(){return{jiraEnabled:false,jiraJql:"",jiraProject:"",jiraStatus:"待办",jiraRoles:"Planner",jiraIssueType:"sub-bug",jiraConnectionId:"",jiraAccount:"",groupId:concreteGroup(),id:"",name:"",description:"",dispatchMode:"group",supervisorAgentId:"",supervisorTimeoutSec:7200,advanceMode:"automatic",dingtalkShowExecutionDetails:false,defaultStepModel:"gpt-6.1-sol",defaultStepReasoningEffort:null,enabled:true,steps:[]}}
 function jiraFieldsFromQuery(query){
@@ -427,7 +460,14 @@ function setDraft(sop){
   const copy={...blankSop(),...sop,jiraEnabled:!!sop.jira,jiraJql:sop.jira?.jql||"",jiraProject:jiraFields?.project||"",jiraStatus:jiraFields?.status||"待办",jiraRoles:jiraFields?.roles??"Planner",jiraIssueType:jiraFields?.issueType??"sub-bug",jiraAccount:sop.jira?.account||"",jiraConnectionId:sop.jira?.connectionId||"",dispatchMode:"group",legacyFixed:!!sop.id&&sop.dispatchMode!=="group",supervisorAgentId:"",steps:(sop.steps||[]).map(s=>normalizeStep({...s,agentId:"",workingDirectory:""}))};
   state.sop.original=sop.id?sop:null;state.sop.draft=copy;state.sop.selectedNodeId=copy.steps[0]?._clientId||null;state.sop.tab="workflow";state.sop.baseline=draftFingerprint(copy);
 }
-function sopPayload(d=state.sop.draft){return{jira:d.jiraEnabled?{jql:sopJiraQuery(d),connectionId:d.jiraConnectionId||""}:null,groupId:d.groupId,name:d.name.trim(),description:(d.description||"").trim(),dispatchMode:"group",supervisorTimeoutSec:Number(d.supervisorTimeoutSec),advanceMode:d.advanceMode||"automatic",dingtalkShowExecutionDetails:d.dingtalkShowExecutionDetails===true,defaultStepModel:d.defaultStepModel,defaultStepReasoningEffort:d.defaultStepReasoningEffort||null,enabled:d.enabled!==false,steps:d.steps.map(s=>({id:s.id||undefined,displayName:(s.displayName||"").trim(),roleId:s.roleId,instruction:(s.instruction||"").trim(),expectedOutput:(s.expectedOutput||DEFAULT_EXPECTED_OUTPUT).trim(),permissionProfile:s.permissionProfile||"read_only",writeEnabled:(s.permissionProfile||"read_only")!=="read_only",modelOverride:s.modelOverride||null,reasoningEffortOverride:s.reasoningEffortOverride||null,timeoutSec:Number(s.timeoutSec),skills:[...(s.skills||[])],mcps:[...(s.mcps||[])]}))}}
+function sopProfileMode(d){
+  const saved=state.sop.original;
+  if(saved&&saved.id===d.id&&(saved.projectProfileId||"")===(d.projectProfileId||"")&&["standard","business"].includes(saved.projectMode))return saved.projectMode;
+  return d.projectProfileId?"collector":null;
+}
+function sopPayload(d=state.sop.draft){
+  const mode=sopProfileMode(d);
+  return{...(mode?{projectProfileId:d.projectProfileId||null,projectMode:mode}:{}),jira:d.jiraEnabled&&!mode?{jql:sopJiraQuery(d),connectionId:d.jiraConnectionId||""}:null,groupId:d.groupId,name:d.name.trim(),description:(d.description||"").trim(),dispatchMode:"group",supervisorTimeoutSec:Number(d.supervisorTimeoutSec),advanceMode:d.advanceMode||"automatic",dingtalkShowExecutionDetails:d.dingtalkShowExecutionDetails===true,defaultStepModel:d.defaultStepModel,defaultStepReasoningEffort:d.defaultStepReasoningEffort||null,enabled:d.enabled!==false,steps:d.steps.map(s=>({id:s.id||undefined,displayName:(s.displayName||"").trim(),roleId:s.roleId,instruction:(s.instruction||"").trim(),expectedOutput:(s.expectedOutput||DEFAULT_EXPECTED_OUTPUT).trim(),permissionProfile:s.permissionProfile||"read_only",writeEnabled:(s.permissionProfile||"read_only")!=="read_only",modelOverride:s.modelOverride||null,reasoningEffortOverride:s.reasoningEffortOverride||null,timeoutSec:Number(s.timeoutSec),skills:[...(s.skills||[])],mcps:[...(s.mcps||[])]}))}}
 function draftFingerprint(d=state.sop.draft){return d?JSON.stringify(sopPayload(d)):""}
 function isSopDirty(){return !!state.sop.draft&&draftFingerprint()!==state.sop.baseline}
 function confirmDiscard(){return !isSopDirty()||confirm("当前工作流有未保存的修改，确定放弃吗？")}
@@ -445,6 +485,7 @@ function syncDirtyUi(){
 
 function renderSopWorkspace(){
   queueMicrotask(()=>loadSopJiraOptions());
+  queueMicrotask(()=>{if(typeof loadProfileChoices==="function")loadProfileChoices(document.querySelector('[data-sop-field="projectProfileId"]'),state.sop.draft)});
   sopSelectionVersion++;
   $("#content").className="content sop-content";
   renderSopPicker();
@@ -503,16 +544,27 @@ function inspectorHtml(){
   const hasNode=!!selectedStep();
   return `<div class="inspector-tabs"><button class="${state.sop.tab==="workflow"?"active":""}" data-inspector-tab="workflow">流程设置</button><button class="${state.sop.tab==="node"?"active":""}" data-inspector-tab="node" ${hasNode?"":"disabled"}>节点设置</button></div><div class="inspector-body">${state.sop.tab==="node"&&hasNode?nodeInspectorHtml(selectedStep()):workflowInspectorHtml()}</div>`;
 }
+function sopProfileHint(d){
+  const mode=sopProfileMode(d);
+  if(mode==="standard")return "旧配置保留普通执行和原资料。更换资料后将改为采集。";
+  if(mode==="business")return "旧配置保留工单领取规则，优先使用工单资料。若需改为采集，请先解除工单任务引用。";
+  if(mode==="collector")return "已挂载采集资料。运行时查询并分类工单，该流程不接收工单。";
+  if(d.jiraEnabled)return "当前使用旧 Jira 领取条件。挂载资料将替换旧条件，改为采集。";
+  return "手动挂载资料后用于采集。未挂载时直接执行，收到采集流程分配的工单后转为自动接单。";
+}
 function workflowInspectorHtml(){
   const d=state.sop.draft;if(!d)return `<div class="inspector-empty">请先选择工作流</div>`;
   return `<div class="inspector-heading"><strong>工作流配置</strong><small>设置工作流的基础运行参数</small></div>
-    <label>所属分组 *<select data-sop-field="groupId" required>${groupOptions(d.groupId)}</select></label>
+    <label>所属分组 *<select data-sop-field="groupId" required ${d.autoReceive?"disabled":""}>${groupOptions(d.groupId)}</select></label>
     <label>工作流名称 *<input data-sop-field="name" maxlength="100" value="${esc(d.name)}" placeholder="例如：需求开发与质量验收"></label>
     <label>步骤默认模型<select data-sop-field="defaultStepModel">${modelOptionsHtml(d.defaultStepModel)}</select></label>
     <div data-effort-control="workflow">${effortControlHtml()}</div>
     <label>步骤流转方式<select data-sop-field="advanceMode"><option value="automatic" ${d.advanceMode==="automatic"?"selected":""}>全自动（完成后立即继续）</option><option value="semi_automatic" ${d.advanceMode==="semi_automatic"?"selected":""}>半自动（等待确认，遇阻先讨论）</option></select></label>
     <p class="meta">启动时自动选择空闲监督机和本组执行机；本次全部步骤在同一台执行机、同一工作目录执行。</p>${d.legacyFixed?'<p class="meta">此 SOP 仍保存着旧机器设置，点击保存后，新运行改用分组调度。历史运行快照保持原样。</p>':''}
-    <label class="check"><input data-sop-field="jiraEnabled" type="checkbox" ${d.jiraEnabled?"checked":""}> 中央统一领取 Jira</label>
+    ${d.autoReceive?"":`
+    <label>采集资料（选填）<select data-sop-field="projectProfileId" ${d.groupId?"":"disabled"}><option value="">未挂载资料</option>${d.projectProfileId?`<option selected value="${esc(d.projectProfileId)}">当前资料</option>`:''}</select></label>
+    <p class="meta">${sopProfileHint(d)}</p>`}
+    ${d.jiraEnabled?`<label class="check"><input data-sop-field="jiraEnabled" type="checkbox" checked>使用已保存的旧 Jira 领取条件</label>`:''}
     ${d.jiraEnabled?sopJiraOptionsHtml(d):''}
     <label>主监督最长时间（秒）<input data-sop-field="supervisorTimeoutSec" type="number" min="10" max="43200" value="${d.supervisorTimeoutSec}"><small>最多 43200 秒（12 小时），保存后用于新运行。</small></label>
     <label class="check"><input data-sop-field="dingtalkShowExecutionDetails" type="checkbox" ${d.dingtalkShowExecutionDetails?"checked":""}> 钉钉显示思考过程和工具调用</label>
@@ -593,7 +645,7 @@ function nodeInspectorHtml(s){
     <div class="selected-role"><i>${esc(role.name.slice(0,1))}</i><div><strong>${esc(role.name)}</strong><small>${esc(role.duty||"暂无职责说明")}</small></div>${role.enabled===false?'<b>已停用</b>':""}</div>
     <label>显示名称 *<input data-node-field="displayName" value="${esc(s.displayName)}"></label>
     <div class="instruction-field"><span class="field-title">步骤执行要求 <em class="instruction-source ${s.instruction.trim()?"custom":"inherited"}">${s.instruction.trim()?"自定义":"继承角色"}</em></span><button type="button" data-instruction-edit aria-haspopup="dialog" aria-controls="instructionDialog">编辑</button></div>
-    <p class="meta">沿用本次运行分配的执行机与工作目录。工作目录在机器管理中配置。</p>
+    <p class="meta">沿用本次运行分配的执行机与工作目录。备用工作目录在机器管理中配置。</p>
     <label>模型<select data-node-field="modelOverride"><option value="">继承工作流默认模型</option>${modelOptionsHtml(s.modelOverride)}</select></label>
     <div data-effort-control="node">${effortControlHtml(s)}</div>
     <div class="inspector-grid"><label>超时（秒）<input data-node-field="timeoutSec" type="number" min="10" max="7200" value="${s.timeoutSec}"></label></div>
@@ -659,7 +711,7 @@ async function selectSop(id){
 function startNewSop(){if(!concreteGroup())return chooseGroup(()=>startNewSop());if(!confirmDiscard())return;setDraft(blankSop());renderSopWorkspace();setTimeout(()=>document.querySelector('[data-sop-field="name"]')?.focus(),0)}
 
 $("#roleForm").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget;if(f.dataset.saving)return;if(!f.duty.value.trim()){f.duty.setCustomValidity("请填写角色职责");f.duty.reportValidity();return}f.dataset.saving="true";const submit=f.querySelector("button.primary");submit.disabled=true;const b={groupId:f.elements.groupId.value,name:f.name.value,duty:f.duty.value,enabled:f.enabled.checked};try{if(f.id.value){b.version=Number(f.version.value);await api(`/api/roles/${f.id.value}`,{method:"PUT",body:JSON.stringify(b)})}else await api("/api/roles",{method:"POST",body:JSON.stringify(b)});$("#roleDialog").close();toast("角色已保存");render()}catch(x){toast(x.message)}finally{delete f.dataset.saving;submit.disabled=false}});
-$("#taskForm").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget;if(f.dataset.saving)return;f.dataset.saving="true";const submit=f.querySelector("button.primary");submit.disabled=true;const b={groupId:f.elements.groupId.value,name:f.name.value,objective:f.objective.value,sopId:f.sopId.value,additionalNotes:f.additionalNotes.value,enabled:f.enabled.checked,dingtalkTargetId:f.dingtalkTargetId.value||null,notifyDingTalk:f.notifyDingTalk.checked,blockedNotificationGroupId:f.blockedNotificationGroupId.value};try{await api(f.id.value?`/api/task-definitions/${f.id.value}`:"/api/task-definitions",{method:f.id.value?"PUT":"POST",body:JSON.stringify(b)});$("#taskDialog").close();toast("任务定义已保存");render()}catch(x){toast(x.message)}finally{delete f.dataset.saving;submit.disabled=false}});
+$("#taskForm").addEventListener("submit",async e=>{e.preventDefault();const f=e.currentTarget;if(f.dataset.saving)return;f.dataset.saving="true";const submit=f.querySelector("button.primary");submit.disabled=true;const b={groupId:f.elements.groupId.value,name:f.name.value,objective:f.objective.value,sopId:f.sopId.value,additionalNotes:f.additionalNotes.value,enabled:f.enabled.checked,dingtalkTargetId:f.dingtalkTargetId.value||null,notifyDingTalk:f.notifyDingTalk.checked,blockedNotificationGroupId:f.blockedNotificationGroupId.value};try{await api(taskSavePath(f),{method:f.id.value?"PUT":"POST",body:JSON.stringify(b)});$("#taskDialog").close();toast("任务定义已保存");render()}catch(x){toast(x.message)}finally{delete f.dataset.saving;submit.disabled=false}});
 document.addEventListener("click",e=>{const button=e.target.closest("[data-dialog-close]");if(button){const dialog=button.closest("dialog");if(dialog&&dialog.dispatchEvent(new Event("cancel",{cancelable:true})))dialog.close()}});
 $("#taskForm").addEventListener("change",e=>{if(e.target.name==="dingtalkTargetType")syncTaskDingTalkTargetFields(e.currentTarget)});
 
@@ -744,12 +796,16 @@ $("#content").addEventListener("change",async e=>{
   if(handleSopJiraChange(e))return;
   if(e.target.matches("[data-target-enabled]")){const card=e.target.closest("[data-target-id]"),target=state.dingtalkTargets.find(x=>x.id===card?.dataset.targetId);if(target?.targetType==="PERSON"){const previous=target.enabled;e.target.disabled=true;try{const saved=await api(`/api/dingtalk/targets/${target.id}`,{method:"PUT",body:JSON.stringify({displayName:target.displayName,enabled:e.target.checked})});Object.assign(target,saved);toast("人员启用状态已自动保存")}catch(x){e.target.checked=previous;toast(x.message)}finally{e.target.disabled=!target.available}return}}
   if(e.target.dataset.sopField||e.target.dataset.nodeField)queueMicrotask(refreshEffortControls);
-  const sf=e.target.dataset.sopField;if(sf&&state.sop.draft){updateField(e.target,state.sop.draft,sf);if(sf==="jiraEnabled"){
+  const sf=e.target.dataset.sopField;if(sf&&state.sop.draft){updateField(e.target,state.sop.draft,sf);if(sf==="projectProfileId"||sf==="groupId"){
+    const d=state.sop.draft;
+    if(sf==="groupId")d.projectProfileId=null;
+    if(d.projectProfileId)d.jiraEnabled=false;
+    renderSopWorkspace();return
+  }if(sf==="jiraEnabled"){
     sopJiraEditor=null;renderSopWorkspace();
-    if(state.sop.draft.jiraEnabled)await openSopJiraEditor();
     return
-  }if(sf==="groupId"||sf==="advanceMode"){renderSopWorkspace();return}syncDirtyUi();return}
-  const nf=e.target.dataset.nodeField,step=selectedStep();if(nf&&step){updateField(e.target,step,nf);if(nf==="permissionProfile")step.writeEnabled=step.permissionProfile!=="read_only";if(nf==="agentId"&&!agentPermissionProfiles(step.agentId).includes(step.permissionProfile)){step.permissionProfile="read_only";step.writeEnabled=false;renderSopWorkspace();return}syncDirtyUi()}
+  }if(sf==="advanceMode"||sf==="defaultStepModel"){renderSopWorkspace();return}syncDirtyUi();return}
+  const nf=e.target.dataset.nodeField,step=selectedStep();if(nf&&step){updateField(e.target,step,nf);if(nf==="modelOverride"){renderSopWorkspace();return}if(nf==="permissionProfile")step.writeEnabled=step.permissionProfile!=="read_only";if(nf==="agentId"&&!agentPermissionProfiles(step.agentId).includes(step.permissionProfile)){step.permissionProfile="read_only";step.writeEnabled=false;renderSopWorkspace();return}syncDirtyUi()}
 });
 $("#content").addEventListener("dragstart",e=>{
   const role=e.target.closest("[data-drag-role]"),node=e.target.closest("[data-node-id]");
@@ -876,7 +932,7 @@ async function navigateToPage(b,retry=false){
   document.querySelector("nav .active").classList.remove("active");b.classList.add("active");state.page=b.dataset.page;
   if(state.page==="schedules"){const url=new URL(location.href);url.searchParams.set("page","schedules");history.replaceState(null,"",url)}
   {const url=new URL(location.href);url.searchParams.set("page",state.page);history.replaceState(null,"",url)}
-  const map={"jira-accounts":["Jira 账号管理","＋ 新增账号"],jira:["Jira 分发中心",""],mcps:["MCP 管理",""],skills:["Skill 管理",""],groups:["总览","＋ 新建分组"],schedules:["定时任务管理","＋ 新建定时任务"],runs:["任务运行",""],machines:["机器管理",""],roles:["角色管理","＋ 新建角色"],sops:["SOP 工作流","＋ 新建 SOP"],tasks:["任务定义","＋ 新建任务"],runtime:["运行状态",""],dingtalk:["钉钉机器人",""],"dingtalk-targets":["钉钉通知对象",""]};
+  const map={"project-profiles":["项目资料","＋ 新增资料"],jira:["Jira 分发中心",""],mcps:["MCP 管理",""],skills:["Skill 管理",""],groups:["总览","＋ 新建分组"],schedules:["定时任务管理","＋ 新建定时任务"],runs:["任务运行",""],machines:["机器管理",""],roles:["角色管理","＋ 新建角色"],sops:["SOP 工作流","＋ 新建 SOP"],tasks:["任务定义","＋ 新建任务"],runtime:["运行状态",""],dingtalk:["钉钉机器人",""],"dingtalk-targets":["钉钉通知对象",""]};
   [$("#title").textContent,$("#create").textContent]=map[state.page];
   $("#create").classList.toggle("hidden",["jira","runs","machines","skills","mcps","runtime","dingtalk","dingtalk-targets"].includes(state.page));
   await render();
@@ -888,13 +944,13 @@ async function navigateToPage(b,retry=false){
   }finally{setSyncWait(false);navigationPending=false}
 }
 document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>navigateToPage(b));
-$("#create").onclick=()=>state.page==="jira-accounts"?editJiraAccount():state.page==="groups"?editGroup():state.page==="roles"?openRole():state.page==="sops"?startNewSop():state.page==="tasks"?openTask():state.page==="schedules"?openSchedule().catch(e=>toast(e.message)):null;
+$("#create").onclick=()=>state.page==="project-profiles"?editProjectProfile():state.page==="groups"?editGroup():state.page==="roles"?openRole():state.page==="sops"?startNewSop():state.page==="tasks"?openTask():state.page==="schedules"?openSchedule().catch(e=>toast(e.message)):null;
 $("#refresh").onclick=async()=>{if(state.page==="sops"&&!confirmDiscard())return;try{if(state.page==="sops"){effortCatalogs.clear();await render({refreshDraft:true})}else await render()}catch(e){toast(e.message)}};
 window.addEventListener("beforeunload",e=>{if(isSopDirty()){e.preventDefault();e.returnValue=""}});
 setInterval(refreshAgentRuntimeStatuses,10000);
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)refreshAgentRuntimeStatuses()});
 const initialPage=new URLSearchParams(location.search).get("page");
-const initialButton=[...document.querySelectorAll("nav [data-page]")].find(b=>b.dataset.page===initialPage);
+const initialButton=[...document.querySelectorAll("nav [data-page]")].find(b=>b.dataset.page===(initialPage==="jira-accounts"?"project-profiles":initialPage));
 if(initialButton&&initialPage!=="roles")initialButton.click();else render().catch(e=>toast(e.message));
 
 
@@ -909,7 +965,11 @@ function effortControlHtml(step=null) {
   const d=state.sop.draft;if(!d)return '';
   const steps=step?[step]:d.steps;
   const value=(step?step.reasoningEffortOverride:d.defaultStepReasoningEffort)||'';
-  if(d.dispatchMode==='group')return `<label>${step?'思考强度':'步骤默认思考强度'}<select ${step?'data-node-field="reasoningEffortOverride"':'data-sop-field="defaultStepReasoningEffort"'}><option value="">${step?'继承流程设置':'使用执行服务默认值'}</option>${Object.keys(EFFORT_LABELS).map(x=>`<option value="${x}" ${x===value?'selected':''}>${EFFORT_LABELS[x]}</option>`).join('')}</select><small>分配时核对模型和思考强度，只有满足全部步骤要求的执行机才会接收任务。</small></label>`;
+  if(d.dispatchMode==='group'){
+    const model=step?.modelOverride||d.defaultStepModel;
+    const hint=model==='gpt-6.3-astra'?'建议使用执行服务默认值或“无”。若流程设置了其他思考强度，可在使用 gpt-6.3-astra 的步骤单独选择“无”，避免因强度不匹配而排队。':'分配时核对模型和思考强度，只有满足全部步骤要求的执行机才会接收任务。';
+    return `<label>${step?'思考强度':'步骤默认思考强度'}<select ${step?'data-node-field="reasoningEffortOverride"':'data-sop-field="defaultStepReasoningEffort"'}><option value="">${step?'继承流程设置':'使用执行服务默认值'}</option>${Object.keys(EFFORT_LABELS).map(x=>`<option value="${x}" ${x===value?'selected':''}>${EFFORT_LABELS[x]}</option>`).join('')}</select><small>${hint}</small></label>`;
+  }
   const values=new Set(steps.flatMap(effortOptionsFor));
   const missing=steps.some(x=>!x.agentId), loading=steps.some(x=>x.agentId&&(!effortCatalogs.has(x.agentId)||effortCatalogs.get(x.agentId).loading));
   const errors=steps.some(x=>effortCatalogs.get(x.agentId)?.error);

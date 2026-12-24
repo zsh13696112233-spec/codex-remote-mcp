@@ -86,9 +86,8 @@
 | [MachineService](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/application/MachineService.java) | 代理中央机器管理，在移动、删除和 SOP 校验前结合 `GroupService` 检查配置引用；实际机器数据通过 `GatewayClient` 管理。 |
 | [SkillService](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/application/SkillService.java) | 封装 Skill 网关路径和请求响应，提供 `list`、`upload`、`inventory`、`assign`、`checkDirectory`、`deployments`、`create`、`action`；Java 不直接执行安装命令。 |
 | [McpService](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/application/McpService.java) | 封装 MCP 安装包和部署网关请求；结构与 `SkillService` 类似，实际安装及验收在 Python 边界之后。 |
-| [JiraPoolService](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/application/JiraPoolService.java) | `enqueue` 将启动需求入库，定时处理请求并协调网关工单池、领取预留与工作流提交；`status`、`board`、`statistics` 提供请求、分发看板和统计查询。 |
+| [JiraPoolService](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/application/JiraPoolService.java) | `enqueue` 将启动需求入库，新请求提交后异步派发，定时扫描未完成请求，协调网关工单池、领取预留与工作流提交；`status`、`board`、`statistics` 提供请求、分发看板和统计查询。 |
 | [DailyTaskScheduler](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/application/DailyTaskScheduler.java) | 北京时间每日及间隔任务调度。`tick` 领取到期规则并启动；Jira 走任务池，资源不足时延期；`reconcile` 核对活动运行，`synchronizeScopes` 同步历史运行归属。 |
-| [JiraCollectionScheduler](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/application/JiraCollectionScheduler.java) | 周期调用 `JiraCollectionService.synchronize`，更新中央采集范围；独立于实际任务启动。 |
 | [BlockedNotificationScheduler](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/application/BlockedNotificationScheduler.java) | 分别安排阻断通知的状态核对和投递，调用 `BlockedNotificationService.reconcile/deliver`。 |
 | [JiraEmptyReminderScheduler](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/application/JiraEmptyReminderScheduler.java) | 周期调用 `JiraEmptyReminderService.reconcile` 检查缺任务提醒。 |
 | [BoundedWork](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/application/BoundedWork.java) | 有界后台工作执行器。`submit(key, task)` 按键防止同一工作重入，限制线程和排队容量；`available` 供调度判断容量，`close` 释放执行器。 |
@@ -107,7 +106,7 @@
 | [RunCatalogStore](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/domain/RunCatalogStore.java) | 用 `EntityManager` 查询统一运行目录；`list` 完成筛选、分页和本地记录映射，不承担工作流执行。 |
 | [JiraRequestStore](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/domain/JiraRequestStore.java) | Jira 启动请求的 JDBC 持久化；`enqueue/pending/status` 管理请求，`validate/prepare/reservation/dispatched` 协调冻结条件、启动预留和派发结果，`scheduleOverview` 提供定时概览。 |
 | [JiraAccountService](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/domain/JiraAccountService.java) | Java 侧账号管理与分组引用校验，`list/save/test/options/delete` 调用中央网关；结合本地配置检查引用关系。账号令牌保存在中央 SQLite 专用表，Java MySQL 保存业务引用。 |
-| [JiraCollectionService](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/domain/JiraCollectionService.java) | `synchronize` 从启用且有效的任务定义和 SOP 读取 Jira 查询范围，持配置写锁提交 `/jira-polling`；不创建运行或占用执行机。 |
+| [JiraCollectionService](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/domain/JiraCollectionService.java) | `synchronizeTargets` 在配置写锁内向网关同步可接单 SOP，不查询 Jira。 |
 | [JiraReminderWindow](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/domain/JiraReminderWindow.java) | 缺任务提醒的北京时间周时间窗计算；`validate` 校验星期与时段，`current` 处理跨天并合并相邻、重叠窗口；`Window` 保存起止时刻。 |
 | [BlockedNotificationStore](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/domain/BlockedNotificationStore.java) | 阻断通知配置、接收对象冻结及投递状态存储；`reserve/poll/prepare/claim/finish/retry` 形成通知状态链，`Notice` 为内部记录。 |
 | [DingTalkTargetDirectory](../services/role-task-config-center/src/main/java/com/codexflow/configcenter/domain/DingTalkTargetDirectory.java) | 维护人员、群和部门目录；`syncPeople/syncDirectory` 同步，`discoverGroup` 发现群，`directory/list/update/delete` 服务管理页面；内嵌远程目录和展示记录类型。 |
@@ -319,11 +318,11 @@
 
 ### Jira 采集与派发
 
-采集范围：`JiraCollectionScheduler → JiraCollectionService → GatewayClient /jira-polling → Python`。
+接单目标由 `ConfigService` 在 SOP 配置提交后通知同步。`WorkflowRunService` 在提交采集运行前再次调用 `JiraCollectionService.synchronizeTargets → GatewayClient /jira-intake-targets → Python`。
 
-实际派发：启动入口 `→ JiraPoolService → JiraRequestStore → 网关工单池／预留 → WorkflowRunService → 工作流提交`。
+实际派发经过 `JiraRequestStore.enqueue → 事务提交 → JiraPoolService.onEnqueued → 网关工单池／预留 → WorkflowRunService → 工作流提交`。
 
-两条链独立：配置中心从业务配置导出采集范围，Python 承担中央 Jira 访问及池状态；启动请求在本地持久化后等待可用工单与资源，不等同于每次采集都启动任务。缺任务提醒另由 `JiraEmptyReminderScheduler → JiraEmptyReminderService` 结合采集状态和 `JiraReminderWindow` 判断。
+采集 SOP 按任务配置执行查询并回写分类，业务派发从池中领取。旧账号提醒只检查历史采集状态，不访问 Jira。
 
 ### 钉钉启动与讨论
 

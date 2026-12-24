@@ -126,7 +126,7 @@ function jiraCenterHtml() {
       <form id="poolFilters" class="run-filters jira-pool-filters">
         <label>项目 / 工单编号<input id="poolProject" type="search" maxlength="160" placeholder="如 DEMO、DEMO-123 或 123"></label>
         <label>SOP 流程<select id="poolSop"><option value="">全部 SOP</option></select></label><label>任务名称 / 工单标题<input id="poolTask" type="search" maxlength="160" placeholder="输入名称或标题关键词"></label>
-        <label>工单状态<select id="poolState"><option value="">全部状态</option><option value="pending">待分配</option><option value="reserved">启动中</option><option value="running">执行中</option><option value="completed">已完成</option><option value="failed">失败</option><option value="invalid">已不符合条件</option></select></label>
+        <label>工单状态<select id="poolState"><option value="">全部状态</option><option value="unmatched">待匹配</option><option value="pending">待分配</option><option value="reserved">启动中</option><option value="running">执行中</option><option value="completed">已完成</option><option value="failed">失败</option><option value="invalid">已不符合条件</option></select></label>
         <div class="actions"><button id="poolFilter" class="primary" type="submit">查询</button><button id="poolReset" type="button">重置</button></div>
       </form>
       <section class="jira-pool-summary" aria-label="当前筛选工单摘要">
@@ -138,7 +138,7 @@ function jiraCenterHtml() {
     </section>
     <section id="jiraCollections" class="jira-view-panel" aria-label="采集记录" hidden>
       <div class="jira-record-tools">
-        <div class="jira-view-tabs" aria-label="记录类型"><button type="button" data-record-kind="poll" aria-pressed="true">账号采集</button><button type="button" data-record-kind="dispatch" aria-pressed="false">派发记录</button></div>
+        <div class="jira-view-tabs" aria-label="记录类型"><button type="button" data-record-kind="poll" aria-pressed="true">采集记录</button><button type="button" data-record-kind="dispatch" aria-pressed="false">派发记录</button></div>
         <label class="jira-history-filter"><select id="jiraRecordSop" aria-label="筛选记录的 SOP"><option value="">全部 SOP</option></select></label>
       </div>
       <p id="recordNotice" role="status" aria-live="polite"></p>
@@ -151,6 +151,11 @@ function jiraCenterHtml() {
       <label class="jira-history-filter"><select id="jiraHistorySop" aria-label="SOP 流程"><option value="">全部 SOP</option></select></label><p id="jiraNotice" role="status">正在加载…</p><div id="jiraRows" class="jira-table-scroll"></div>
       <footer id="historyPager" class="jira-pagination"></footer>
     </section>
+    <dialog id="jiraClassification" aria-labelledby="jiraClassificationTitle">
+      <button type="button" class="dialog-close" data-dialog-close aria-label="关闭分类依据">×</button>
+      <h2 id="jiraClassificationTitle">分类依据</h2>
+      <div data-classification-body></div>
+    </dialog>
     <dialog id="jiraBlockedReason" aria-labelledby="jiraBlockedReasonTitle">
       <button type="button" class="dialog-close" data-dialog-close aria-label="关闭执行记录">×</button>
       <h2 id="jiraBlockedReasonTitle">执行记录</h2><div data-execution-body></div>
@@ -168,7 +173,10 @@ function showJiraView(view) {
   document.querySelectorAll('[data-jira-view]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.jiraView===view)));
   $('#poolNotice').hidden=view!=='pool';
   if(view!=='history')$('#jiraDetails')?.close();
-  if(view!=='pool')$('#jiraBlockedReason')?.close();
+  if(view!=='pool'){
+    $('#jiraBlockedReason')?.close();
+    $('#jiraClassification')?.close();
+  }
 }
 function loadActiveJiraView(background=false) {
   if(['statistics','sopStats','developers'].includes(jiraView))return loadJiraStatistics({background});
@@ -226,7 +234,16 @@ async function renderJiraRuns() {
   $('#poolFilters').onsubmit=event=>{event.preventDefault();poolSopInitialized=true;poolFilters={project:$('#poolProject').value.trim(),task:$('#poolTask').value.trim(),state:$('#poolState').value,sopId:$('#poolSop').value};loadJiraPool(null)};
   $('#poolSop').onchange=()=>{poolSopInitialized=true;poolFilters={...poolFilters,sopId:$('#poolSop').value};loadJiraPool(null)};
   $('#poolReset').onclick=()=>{poolSopInitialized=true;$('#poolFilters').reset();poolFilters={project:'',task:'',state:'',sopId:''};loadJiraPool(null)};
-  $('#poolItems').onclick=event=>{const button=event.target.closest('[data-pool-executions]');if(button)openJiraPoolExecution(button.dataset.poolExecutions)};
+  $('#poolItems').onclick=event=>{
+    const remove=event.target.closest('[data-pool-remove]');
+    if(remove)return removeJiraPoolItem(remove);
+    const classification=event.target.closest('[data-pool-classification]');
+    if(classification)return showJiraClassification(classification.dataset.poolClassification);
+    const profile=event.target.closest('[data-pool-profile]');
+    if(profile)return viewProjectProfile(profile.dataset.poolProfile);
+    const button=event.target.closest('[data-pool-executions]');
+    if(button)openJiraPoolExecution(button.dataset.poolExecutions);
+  };
   $('#jiraRows').onclick=event=>{const button=event.target.closest('[data-jira-details]');if(button)openJiraDetails(button.dataset.jiraDetails)};
   await loadActiveJiraView();
 }
@@ -293,7 +310,7 @@ function recordElapsed(r){
 }
 function pollRecordRows(r){
   const detailId='jira-record-'+r.requestId, open=expandedRecords.has(r.requestId);
-  const name=r.accountPoll?(r.accountName||'账号采集'):'历史任务采集';
+  const name=r.source==='intake'?'SOP 采集':r.accountPoll?(r.accountName||'账号采集'):'历史任务采集';
   const title=r.accountPoll?`<button class="jira-record-expand" type="button" data-record-expand="${esc(r.requestId)}" aria-expanded="${open}" aria-controls="${esc(detailId)}">${esc(name)}</button>`:`${name}<small>${esc(r.sopName||r.name)}</small>`;
   const row=`<tr${r.accountPoll?' data-account-record':''}><td>${title}</td><td>${esc(time(r.createdAt))}</td><td>${recordElapsed(r)}</td><td>${recordState(r,pollStates)}${r.reason?(r.accountPoll?'<small>查看详情</small>':'<small>'+esc(r.reason)+'</small>'):''}</td><td>${recordCount(r)}</td></tr>`;
   if(!r.accountPoll)return row;
@@ -303,7 +320,7 @@ function pollRecordRows(r){
 function recordTableHtml(items,kind){
   const dispatch=kind==='dispatch';
   if(!items.length)return `<div class="empty">暂无${dispatch?'派发':'采集'}记录</div>`;
-  const headings=dispatch?['SOP / 任务','触发来源','触发时间','采集结果','候选工单数']:['Jira 账号','发起时间','耗时','结果','工单数'];
+  const headings=dispatch?['SOP / 任务','触发来源','触发时间','采集结果','候选工单数']:['采集来源','发起时间','耗时','结果','工单数'];
   const sources={schedule:'定时',web:'手动',dingtalk:'钉钉'};
   const rows=dispatch?items.map(r=>`<tr><td>${esc(r.sopName||'历史 SOP 未记录')}<small>${esc(r.name)}</small></td><td>${esc(sources[r.source]||'历史来源')}</td><td>${esc(time(r.createdAt))}</td><td>${recordState(r,dispatchStates)}<small>${esc(r.reason||'')}</small></td><td>${recordCount(r)}</td></tr>`):items.map(pollRecordRows);
   return `<table class="jira-table jira-collection-table"><thead><tr>${headings.map(h=>'<th>'+h+'</th>').join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>`;
@@ -378,6 +395,27 @@ let poolLoading=false;
 let poolLoaded=false;
 let poolRequest=0;
 let poolItems=[];
+const removingPoolItems=new Set();
+async function removeJiraPoolItem(button) {
+  const id=button.dataset.poolRemove;
+  const row=poolItems.find(item=>String(item.id)===id);
+  if(!row?.removeScope||removingPoolItems.has(id))return;
+  const {groupId,sopId}=row.removeScope;
+  const scope=groupName(groupId)+' · '+(sopId?'当前 SOP':'全部 SOP');
+  if(!confirm(`确定从「${scope}」的工单池删除 ${row.issue_key}？\n\n不会删除 Jira 原单、采集记录或执行历史。后续重新采集到时可再次入池。`))return;
+  removingPoolItems.add(id);
+  button.disabled=true;
+  try {
+    const result=await api('/api/jira-pool/'+id+'?'+new URLSearchParams({groupId,sopId}),{method:'DELETE'});
+    toast(result.removed?`已从工单池删除 ${row.issue_key}`:'工单已不在当前范围内');
+  } catch(error) {
+    toast(error.message);
+  } finally {
+    removingPoolItems.delete(id);
+    button.disabled=false;
+  }
+  if(state.page==='jira'&&jiraView==='pool')await loadJiraPool();
+}
 let poolExecutionItemId=null;
 function jiraExecutionLabel(execution) {
   if(execution.sopRetryNumber===null)return `第 ${execution.executionNumber} 轮 · 历史 SOP 未记录`;
@@ -415,6 +453,26 @@ function openJiraPoolExecution(id) {
   if(!poolItems.some(row=>String(row.id)===id&&row.executions?.length))return;
   resetJiraPage('executions');poolExecutionItemId=id;$('#jiraBlockedReason').querySelector('[data-execution-body]').jiraMarkup=null;$('#jiraBlockedReason').querySelector('[data-execution-body]').innerHTML='';$('#jiraBlockedReason').showModal();updateJiraPoolExecution();
 }
+function showJiraClassification(id) {
+  const dialog=$('#jiraClassification');
+  const row=poolItems.find(item=>String(item.id)===id);
+  if(!row?.classificationReason){
+    if(dialog.open)dialog.close();
+    return;
+  }
+  const body=dialog.querySelector('[data-classification-body]');
+  const html=`<strong class="jira-execution-issue">${esc(row.issue_key)}</strong>
+    <p>${esc(row.title||'')}</p>
+    <dl><dt>目标 SOP</dt><dd>${esc(row.targetSopName||'未匹配')}</dd>
+      <dt>挂载资料</dt><dd>${esc(row.projectProfileName||'未挂载')}</dd></dl>
+    <p class="jira-classification-reason">${esc(row.classificationReason)}</p>`;
+  if(body.jiraMarkup!==html){
+    body.innerHTML=html;
+    body.jiraMarkup=html;
+  }
+  dialog.dataset.itemId=id;
+  if(!dialog.open)dialog.showModal();
+}
 function jiraPoolTimeHtml(value) {
   return `<span class="jira-pool-time">${esc(time(value)).replace(/\s+/, '<br>')}</span>`;
 }
@@ -429,22 +487,24 @@ function jiraPoolCommitsHtml(row) {
 }
 function jiraPoolRowHtml(row, scoped = false) {
   const run={status:row.run_status,outcome:row.outcome,reasonCategory:row.reasonCategory,waitingFor:row.waitingFor,executionResult:row.executionResult};
-  const labels={invalid:'已不符合条件',pending:'待分配',reserved:'启动中',bound:'已创建运行',consumed:'本次未派发',cancelled:'来源已失效'};
+  const labels={unmatched:'待匹配',invalid:'已不符合条件',pending:'待分配',reserved:'启动中',bound:'已创建运行',consumed:'本次未派发',cancelled:'来源已失效'};
   const waiting=!row.run_status&&['pending','reserved'].includes(row.state);
   const collectedAt=row.collected_at||row.created_at;
   const sources=row.sources||[{name:row.name,groupId:row.group_id}];
   const issueUrl=/^https?:\/\//i.test(row.server_key||'')?`${row.server_key.replace(/\/+$/, '')}/browse/${encodeURIComponent(row.issue_key)}`:null;
-  return `<tr><td data-label="项目 / 工单">${esc(row.issue_key.split('-')[0])} / ${issueUrl?`<a href="${esc(issueUrl)}" target="_blank" rel="noopener">${esc(row.issue_key)}</a>`:esc(row.issue_key)}<small class="jira-issue-title" title="${esc(row.title||'')}">${esc(row.title||'')}</small><small title="最近成功采集的 Jira 状态">Jira：${esc(row.jiraStatus?.name||'未获取')}</small></td>
+  return `<tr><td data-label="项目 / 工单"><div class="jira-issue-heading">${issueUrl?`<a href="${esc(issueUrl)}" target="_blank" rel="noopener">${esc(row.issue_key)}</a>`:esc(row.issue_key)}<small title="最近成功采集的 Jira 状态">Jira：${esc(row.jiraStatus?.name||'未获取')}</small></div><small class="jira-issue-title" title="${esc(row.title||'')}">${esc(row.title||'')}</small></td>
     <td data-label="类型 / 优先级"><span class="jira-type-priority">${row.issueType==='sub-bug'?'<img src="jira-sub-bug.png" width="16" height="16" alt="sub-bug" title="sub-bug">':esc(row.issueType||'未获取')} / ${esc(row.priority||'未获取')}</span></td>
-    <td data-label="开发人">${esc(row.people?.developers?.join('、')||'未获取')}</td>
-    ${scoped?'':`<td data-label="SOP 流程 / 来源" class="jira-sop-cell">${row.workflow_id?`<div class="jira-sop-line"><strong title="${esc(row.currentSop?.sopName||'历史 SOP 未记录')}">${esc(row.currentSop?.sopName||'历史 SOP 未记录')}</strong><span class="jira-sop-caption">${row.run_status&&(!['completed','failed','cancelled'].includes(row.run_status)||row.stop_pending)?'当前执行':'最近执行'}</span></div>`:''}${(row.currentSources||[]).filter(s=>!(row.workflow_id&&(!['completed','failed','cancelled'].includes(row.run_status)||row.stop_pending)&&s.sopId&&s.sopId===row.currentSop?.sopId)).map(s=>`<div class="jira-sop-source"><div class="jira-sop-line"><strong title="${esc(s.sopName||'SOP 未记录')}">${esc(s.sopName||'SOP 未记录')}</strong><span class="jira-sop-caption">待处理</span></div><small>${esc(s.name)}${s.collectionState==='failed'?' · 更新失败，保留上次采集':''}</small></div>`).join('')||(!row.workflow_id?'<span class="jira-sop-caption">暂无有效待处理流程</span>':'')}<details class="jira-sop-history"><summary>历史来源</summary>${sources.map(s=>`<div class="jira-sop-source"><strong title="${esc(s.sopName||'历史 SOP 未记录')}">${esc(s.sopName||'历史 SOP 未记录')}</strong><small>${esc(s.name)} · ${esc(groupName(s.groupId))}</small></div>`).join('')}</details></td>`}
+    <td data-label="开发人 / 分配人">${esc(row.people?.developers?.join('、')||'未获取')}<small>分配人：${esc(row.people?.assignedBy||'未获取')}</small></td>
+    ${scoped?'':`<td data-label="SOP 流程 / 来源" class="jira-sop-cell">${row.workflow_id?`<div class="jira-sop-line"><strong title="${esc(row.currentSop?.sopName||'历史 SOP 未记录')}">${esc(row.currentSop?.sopName||'历史 SOP 未记录')}</strong><span class="jira-sop-caption">${row.run_status&&(!['completed','failed','cancelled'].includes(row.run_status)||row.stop_pending)?'当前执行':'最近执行'}</span></div>`:''}${(row.currentSources||[]).filter(s=>!(row.workflow_id&&(!['completed','failed','cancelled'].includes(row.run_status)||row.stop_pending)&&s.sopId&&s.sopId===row.currentSop?.sopId)).map(s=>`<div class="jira-sop-source"><div class="jira-sop-line"><strong title="${esc(s.sopName||'SOP 未记录')}">${esc(s.sopName||'SOP 未记录')}</strong><span class="jira-sop-caption">待处理</span></div><small>${esc(s.name)}${s.collectionState==='failed'?' · 更新失败，保留上次采集':''}</small></div>`).join('')||(!row.workflow_id?`<span class="jira-sop-caption">${esc(row.targetSopName||'暂无有效待处理流程')}</span>`:'')}<details class="jira-sop-history"><summary>历史来源</summary>${sources.map(s=>`<div class="jira-sop-source"><strong title="${esc(s.sopName||'历史 SOP 未记录')}">${esc(s.sopName||'历史 SOP 未记录')}</strong><small>${esc(s.name)} · ${esc(groupName(s.groupId))}</small></div>`).join('')}</details></td>`}
+    <td data-label="挂载资料">${row.projectProfileId?`<button type="button" class="jira-profile-link" data-pool-profile="${esc(row.projectProfileId)}">${esc(row.projectProfileName||'查看资料')}</button>${row.profileFromSop?'<small>SOP 默认</small>':''}`:'—'}</td>
     <td data-label="最近采集">${jiraPoolTimeHtml(collectedAt)}${waiting?`<small>已等待 ${Math.max(0,Math.floor((Date.now()-Date.parse(row.queued_at||collectedAt))/60000))} 分钟</small>`:''}</td>
-    <td data-label="流程状态"><span class="jira-status ${row.run_status?jiraStatusKind(run):waiting?'waiting':'muted'}">${esc(row.run_status?jiraRunStatus(run):labels[row.state]||'等待处理')}</span>${row.stop_pending?'<small class="jira-warning">等待确认执行已停止</small>':''}${row.occupiedByOtherSop?`<small class="jira-warning">正在由${esc(row.occupiedByOtherSop.sopName||'其他流程')}处理，暂不可领取</small>`:''}</td>
+    <td data-label="流程状态"><span class="jira-status ${row.run_status?jiraStatusKind(run):waiting?'waiting':'muted'}">${esc(row.run_status?jiraRunStatus(run):labels[row.state]||'等待处理')}</span>${row.classificationReason?`<div class="jira-classification-action"><button type="button" class="jira-profile-link" data-pool-classification="${esc(row.id)}" aria-haspopup="dialog" aria-label="查看 ${esc(row.issue_key)} 的分类依据">分类依据</button></div>`:''}${row.stop_pending?'<small class="jira-warning">等待确认执行已停止</small>':''}${row.occupiedByOtherSop?`<small class="jira-warning">正在由${esc(row.occupiedByOtherSop.sopName||'其他流程')}处理，暂不可领取</small>`:''}</td>
     <td data-label="提交编号">${jiraPoolCommitsHtml(row)}</td>
     <td data-label="执行开始">${row.started_at?jiraPoolTimeHtml(row.started_at):row.workflow_id?'尚未开始':'未创建运行'}</td>
     <td data-label="最近运行耗时">${jiraPoolDuration(row)}</td>
     <td data-label="执行轮数">${Number(row.executionCount??row.executions?.length??0)} 轮</td>
-    <td data-label="执行记录" class="jira-executions-cell">${row.executions?.length?`<button class="jira-executions-view" type="button" data-pool-executions="${esc(row.id)}" aria-label="查看 ${esc(row.issue_key)} 的执行记录">查看</button>`:'<span class="jira-execution-empty">暂无记录</span>'}</td></tr>`;
+    <td data-label="执行记录" class="jira-executions-cell">${row.executions?.length?`<button class="jira-executions-view" type="button" data-pool-executions="${esc(row.id)}" aria-label="查看 ${esc(row.issue_key)} 的执行记录">查看</button>`:'<span class="jira-execution-empty">暂无记录</span>'}</td>
+    <td data-label="操作">${row.removeScope?`<button type="button" class="jira-executions-view jira-pool-delete" data-pool-remove="${esc(row.id)}" aria-label="从工单池删除 ${esc(row.issue_key)}"${removingPoolItems.has(String(row.id))?' disabled':''}>删除</button>`:'—'}</td></tr>`;
 }
 function jiraGroupRowsHtml(group) {
   const pending = group.pendingSops.map(sop =>
@@ -501,12 +561,17 @@ async function loadJiraPool(before=undefined,{background=false}={}) {
         resetJiraPage('pool');saveJiraListFilters();
       }
     }
-    if(!background)$('#jiraBlockedReason')?.close();
+    const classification=$('#jiraClassification');
+    if(!background){
+      $('#jiraBlockedReason')?.close();
+      classification?.close();
+    }
     poolItems=result.items;
+    if(classification?.open)showJiraClassification(classification.dataset.itemId);
     updateJiraSopOptions('#poolSop',result.sops||[]);
     const projectsOpen=$('#poolProjects').querySelector('details')?.open;
     $('#poolProjects').innerHTML=jiraGroupOverviewHtml(result.groupOverview,projectsOpen);
-    $('#poolItems').innerHTML=result.items.length?`<table class="jira-table jira-pool-table${poolFilters.sopId?' jira-pool-scoped':''}"><thead><tr><th>项目 / 工单</th><th>类型 / 优先级</th><th>开发人</th>${poolFilters.sopId?'':'<th>SOP 流程 / 来源</th>'}<th>最近采集</th><th>流程状态</th><th>提交编号</th><th>执行开始</th><th title="最近一轮实际执行的耗时，包含开始后的等待时间，不含开始前排队；按整分钟显示">最近运行耗时</th><th>执行轮数</th><th>执行记录</th></tr></thead><tbody>${result.items.map(row=>jiraPoolRowHtml(row,Boolean(poolFilters.sopId))).join('')}</tbody></table>`:'<div class="empty jira-empty"><strong>暂无符合条件的工单</strong><span>可调整筛选条件，或等待每分钟按账号自动采集更新。</span></div>';
+    $('#poolItems').innerHTML=result.items.length?`<table class="jira-table jira-pool-table${poolFilters.sopId?' jira-pool-scoped':''}"><thead><tr><th>项目 / 工单</th><th>类型 / 优先级</th><th>开发人 / 分配人</th>${poolFilters.sopId?'':'<th>SOP 流程 / 来源</th>'}<th>挂载资料</th><th>最近采集</th><th>流程状态</th><th>提交编号</th><th>执行开始</th><th title="最近一轮实际执行的耗时，包含开始后的等待时间，不含开始前排队；按整分钟显示">最近运行耗时</th><th>执行轮数</th><th>执行记录</th><th>操作</th></tr></thead><tbody>${result.items.map(row=>jiraPoolRowHtml(row,Boolean(poolFilters.sopId))).join('')}</tbody></table>`:'<div class="empty jira-empty"><strong>暂无符合条件的工单</strong><span>可调整筛选条件，或运行采集 SOP 更新工单池。</span></div>';
     updateJiraPoolExecution();
     mountJiraPager('pool','#poolPager',result,()=>loadJiraPool());
     mountJiraPager('projects','#projectPager',jiraPage('projects'),()=>loadJiraPool());

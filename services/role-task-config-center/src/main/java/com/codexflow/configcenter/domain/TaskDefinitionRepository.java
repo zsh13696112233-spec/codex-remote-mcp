@@ -37,6 +37,8 @@ interface TaskDefinitionRepository extends JpaRepository<TaskDefinitionEntity, S
   /** 判断指定 SOP 是否仍被任一未软删除任务引用。 */
   boolean existsBySopIdAndDeletedFalse(String sopId);
 
+  boolean existsBySopIdAndFromIssuePoolTrueAndDeletedFalse(String sopId);
+
   boolean existsByDingtalkTargetIdAndDeletedFalse(String targetId);
 
   Optional<TaskDefinitionEntity> findFirstByDingtalkTargetIdAndDeletedFalse(String targetId);

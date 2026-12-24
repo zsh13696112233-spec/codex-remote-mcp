@@ -175,6 +175,52 @@ function poolFixture() {
   const ctx=context({URLSearchParams,state:{page:'jira'},groupState:{selected:'g'},$:id=>elements[id],api:async()=>result});
   return {ctx,elements,result,run:code=>vm.runInContext(code,ctx)};
 }
+test('删除仅提交确认时的工单范围，防重复提交并刷新列表和汇总',async()=>{
+  const h=poolFixture(),requests=[],messages=[];
+  h.result.items=[{id:42,issue_key:'TEST-1',state:'pending',removeScope:{groupId:'g',sopId:'repair'}},
+    {id:43,issue_key:'TEST-2',state:'reserved',removeScope:null}];
+  await h.run('loadJiraPool()');
+  const html=h.elements['#poolItems'].innerHTML;
+  assert.match(html,/data-pool-remove="42"/);
+  assert.doesNotMatch(html,/data-pool-remove="43"/);
+  let finish;
+  h.ctx.button={dataset:{poolRemove:'42'}};
+  h.ctx.toast=text=>messages.push(text);
+  h.ctx.api=async(url,options)=>{
+    requests.push([url,options?.method]);
+    if(options?.method==='DELETE')return new Promise(resolve=>{finish=resolve});
+    return {...h.result,items:[]};
+  };
+  h.ctx.confirm=()=>false;
+  await h.run('removeJiraPoolItem(button)');
+  assert.equal(requests.length,0);
+  h.ctx.confirm=text=>{assert.match(text,/TEST-1.*\n.*\n.*执行历史/);return true};
+  const request=h.run('removeJiraPoolItem(button)');
+  assert.equal(h.ctx.button.disabled,true);
+  await h.run('removeJiraPoolItem(button)');
+  assert.deepEqual(requests,[['/api/jira-pool/42?groupId=g&sopId=repair','DELETE']]);
+  finish({removed:true});
+  await request;
+  assert.equal(requests.length,2);
+  assert.match(messages[0],/已从工单池删除 TEST-1/);
+  assert.match(h.elements['#poolItems'].innerHTML,/暂无符合条件/);
+});
+test('删除冲突提示原因并重新读取占用状态',async()=>{
+  const h=poolFixture();
+  const row={id:8,issue_key:'TEST-8',state:'pending',removeScope:{groupId:'g',sopId:''}};
+  h.result.items=[row];
+  await h.run('loadJiraPool()');
+  h.ctx.confirm=()=>true;
+  h.ctx.toast=text=>{h.message=text};
+  h.ctx.api=async(url,options)=>{
+    if(options?.method==='DELETE')throw new Error('工单已被占用');
+    return {...h.result,items:[{...row,state:'reserved',removeScope:null}]};
+  };
+  await h.run("removeJiraPoolItem({dataset:{poolRemove:'8'}})");
+  assert.equal(h.message,'工单已被占用');
+  assert.doesNotMatch(h.elements['#poolItems'].innerHTML,/data-pool-remove/);
+});
+
 test('pool renders merged sources with Jira issue link and latest collection time',async()=>{
   const h=poolFixture();
   h.result.items=[{issue_key:'TEST-1',title:'<工单>',state:'bound',workflow_id:'run',run_status:'running',
@@ -370,11 +416,11 @@ test('execution records show only current blocking and machine summary',()=>{
   assert.doesNotMatch(html,/本轮结果|交付|步骤总结|机器详情|旧阻断隐藏|结束说明隐藏|本轮阻断原因|<details/);
 });
 test('pool shows developers and missing values but hides assignee',()=>{
-  const ctx=context();ctx.row={issue_key:'TEST-1',sources:[],people:{developers:['<甲>','乙'],assignee:'隐藏的负责人',collectedAt:'隐藏的人员采集时间'}};
+  const ctx=context();ctx.row={issue_key:'TEST-1',sources:[],people:{developers:['<甲>','乙'],assignedBy:'<组长>',assignee:'隐藏的负责人',collectedAt:'隐藏的人员采集时间'}};
   const html=vm.runInContext('jiraPoolRowHtml(row)',ctx);
-  assert.match(html,/&lt;甲&gt;、乙/);assert.doesNotMatch(html,/负责人|隐藏的负责人|隐藏的人员采集时间/);
+  assert.match(html,/分配人：&lt;组长&gt;/);assert.match(html,/&lt;甲&gt;、乙/);assert.doesNotMatch(html,/负责人|隐藏的负责人|隐藏的人员采集时间/);
   delete ctx.row.people;
-  assert.match(vm.runInContext('jiraPoolRowHtml(row)',ctx),/未获取/);
+  assert.match(vm.runInContext('jiraPoolRowHtml(row)',ctx),/分配人：未获取/);
 });
 
 test('pool timestamps split date and clock consistently',()=>{
@@ -660,4 +706,48 @@ test('派发单独请求与分页，迟到的账号结果不能覆盖派发列�
   assert.match(urls[0],/jira-collections\?kind=poll/);assert.match(urls[1],/kind=dispatch/);assert.match(urls[1],/page=3/);
   const html=h.elements['#poolCollections'].innerHTML;
   assert.match(html,/定时任务/);assert.match(html,/等待采集结果/);assert.doesNotMatch(html,/<td>0<\/td>/);
+});
+
+test('挂载资料在全部和按流程筛选时都能查看',()=>{
+  const ctx=context();
+  ctx.row={issue_key:'TEST-1',sources:[],projectProfileId:'card',projectProfileName:'<客户端>',profileFromSop:true};
+  for(const scoped of [false,true]){
+    const html=vm.runInContext('jiraPoolRowHtml(row,'+scoped+')',ctx);
+    assert.match(html,/挂载资料.*data-pool-profile="card".*&lt;客户端&gt;.*SOP 默认/);
+  }
+  delete ctx.row.projectProfileId;
+  assert.match(vm.runInContext('jiraPoolRowHtml(row)',ctx),/data-label="挂载资料">—/);
+});
+
+test('长分类依据只在弹窗显示，保留状态、告警和同一工单的后台更新',async()=>{
+  const h=poolFixture(),body={};
+  const dialog={open:false,dataset:{},querySelector:()=>body,showModal(){this.open=true},close(){this.open=false}};
+  h.elements['#jiraClassification']=dialog;
+  const row={id:37,issue_key:'TEST-37',title:'<标题>',state:'pending',sources:[],stop_pending:true,
+    targetSopName:'<修复>',projectProfileName:'<国服>',classificationReason:'<原因>'+ '说明'.repeat(200)};
+  h.result.items=[row];
+  await h.run('loadJiraPool()');
+  h.ctx.row=row;
+  for(const scoped of [false,true]){
+    const html=h.run('jiraPoolRowHtml(row,'+scoped+')');
+    assert.match(html,/待分配.*data-pool-classification="37".*分类依据.*等待确认执行已停止/);
+    assert.doesNotMatch(html,/原因|说明/);
+  }
+  h.run("showJiraClassification('37')");
+  assert.equal(dialog.open,true);
+  assert.match(body.innerHTML,/TEST-37/);
+  for(const text of ['标题','修复','国服','原因'])assert.ok(body.innerHTML.includes('&lt;'+text+'&gt;'));
+  assert.ok(body.innerHTML.includes('说明'.repeat(200)));
+  row.classificationReason='新的分类说明';
+  await h.run('loadJiraPool(undefined,{background:true})');
+  assert.equal(dialog.open,true);
+  assert.match(body.innerHTML,/新的分类说明/);
+  await h.run('loadJiraPool()');
+  assert.equal(dialog.open,false);
+  h.run("showJiraClassification('37')");
+  h.result.items=[];
+  await h.run('loadJiraPool(undefined,{background:true})');
+  assert.equal(dialog.open,false);
+  delete row.classificationReason;
+  assert.doesNotMatch(h.run('jiraPoolRowHtml(row)'),/data-pool-classification/);
 });

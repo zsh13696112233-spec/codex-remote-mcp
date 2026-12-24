@@ -58,6 +58,9 @@ class DomainJsonMapper {
     result.put("name", sop.name);
     putNullable(result, "description", sop.description);
     result.put("dispatchMode", sop.dispatchMode);
+    putNullable(result, "projectProfileId", sop.projectProfileId);
+    putNullable(result, "projectMode", sop.projectMode);
+    result.put("acceptsIssues", sop.acceptsIssues());
     if (sop.jiraJql == null) result.putNull("jira");
     else {
       var jira = result.putObject("jira");
@@ -102,7 +105,7 @@ class DomainJsonMapper {
   }
 
   /** 将任务定义实体转换为任务响应 JSON。 */
-  ObjectNode task(TaskDefinitionEntity task) {
+  ObjectNode task(TaskDefinitionEntity task, boolean autoReceive) {
     ObjectNode result = newObject();
     result.put("id", task.id);
     result.put("groupId", task.groupId);
@@ -111,6 +114,8 @@ class DomainJsonMapper {
     putNullable(result, "blockedNotificationGroupId", task.blockedNotificationGroupId);
     result.put("sopId", task.sop.id);
     result.put("sopName", task.sop.name);
+    result.put("fromIssuePool", task.usesIssuePool() || autoReceive);
+    result.put("legacyIssueTask", task.usesIssuePool());
     result.put("dispatchMode", task.sop.dispatchMode);
     putNullable(result, "additionalNotes", task.additionalNotes);
     if (task.dingtalkTarget == null) {

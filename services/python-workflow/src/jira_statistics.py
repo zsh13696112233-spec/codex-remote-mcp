@@ -12,7 +12,7 @@ from workflow_store import utc_now
 
 def issue_rows(db, group, project, sop_id):
     return db.execute('''WITH issues AS (
-          SELECT p.server_key,p.issue_key,MIN(p.id) AS id
+          SELECT p.server_key,p.issue_key,MIN(p.id) AS id,MIN(p.removed) AS removed
           FROM jira_pool_items p JOIN jira_collections c USING(request_id)
           WHERE (?='' OR c.group_id=?) AND (?='' OR substr(p.issue_key,1,instr(p.issue_key,'-')-1)=?)
             AND (?='' OR c.sop_id=? OR EXISTS (SELECT 1 FROM workflow_jira_runs j
@@ -27,7 +27,8 @@ def issue_rows(db, group, project, sop_id):
             AND (EXISTS(SELECT 1 FROM jira_execution_history h WHERE h.workflow_id=w.workflow_id)
               OR EXISTS(SELECT 1 FROM workflow_nodes n WHERE n.workflow_id=w.workflow_id AND n.job_id IS NOT NULL))
         ) SELECT i.*,e.workflow_id,e.finished_at FROM issues i LEFT JOIN ended e
-          ON e.server_key=i.server_key AND e.issue_key=i.issue_key AND e.position=1 ORDER BY i.id DESC''',
+          ON e.server_key=i.server_key AND e.issue_key=i.issue_key AND e.position=1
+          WHERE i.removed=0 OR e.workflow_id IS NOT NULL ORDER BY i.id DESC''',
           (group, group, project, project, sop_id, sop_id, sop_id, sop_id, sop_id)).fetchall()
 
 
@@ -94,8 +95,9 @@ def statistics(store, group='', project='', *, items=False, category='', develop
                 active = row['active']
             else:
                 sources = db.execute('''SELECT DISTINCT c.group_id FROM jira_pool_items p JOIN jira_collections c USING(request_id)
-                  WHERE p.server_key=? AND p.issue_key=? AND (?='' OR c.group_id=?)''',
-                  (row['server_key'], row['issue_key'], group, group)).fetchall()
+                  WHERE p.server_key=? AND p.issue_key=? AND (?='' OR c.group_id=?)
+                  AND (p.removed=0 OR ? IS NOT NULL)''',
+                  (row['server_key'], row['issue_key'], group, group, row['workflow_id'])).fetchall()
                 group_ids = [s[0] for s in sources]
                 active = db.execute('''SELECT 1 FROM workflow_jira_runs j JOIN workflows w USING(workflow_id)
                   WHERE j.server_key=? AND j.issue_key=? AND w.status NOT IN ('completed','failed','cancelled')
@@ -124,7 +126,7 @@ def statistics(store, group='', project='', *, items=False, category='', develop
                 # 尚无结束结果时，按最近采集的开发人归属；已有结果仍使用该轮快照。
                 candidate = db.execute('''SELECT p.people_json FROM jira_pool_items p
                   JOIN jira_collections c USING(request_id)
-                  WHERE p.server_key=? AND p.issue_key=?
+                  WHERE p.server_key=? AND p.issue_key=? AND p.removed=0
                   ORDER BY COALESCE(json_extract(p.people_json,'$.collectedAt'),c.finished_at) DESC,p.id DESC LIMIT 1''',
                   (row['server_key'], row['issue_key'])).fetchone()
                 people = json.loads(candidate['people_json'] or '{}').get('developers', [])

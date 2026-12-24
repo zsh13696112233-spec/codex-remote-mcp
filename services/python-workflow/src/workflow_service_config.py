@@ -12,7 +12,7 @@ SERVICE_CONFIG_PATH = REPOSITORY_ROOT / "config" / "workflow-service.json"
 FIELDS = {
     name: tuple(name.split("."))
     for name in (
-        "workflow_db", "skill_deployment", "mcp_deployment", "machine_defaults.cwd", "machine_defaults.protocol",
+        "workflow_db", "intake_gateway_url", "skill_deployment", "mcp_deployment", "machine_defaults.cwd", "machine_defaults.protocol",
         "machine_defaults.model", "machine_defaults.allow_write", "machine_defaults.allow_full_access",
         "machine_defaults.token_env", "machine_defaults.token_file",
         "machine_defaults.sidecar_token_template", "machine_defaults.orchestration_mode",

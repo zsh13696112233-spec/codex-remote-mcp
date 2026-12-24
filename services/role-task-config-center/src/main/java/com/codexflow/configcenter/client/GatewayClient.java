@@ -34,6 +34,22 @@ public class GatewayClient {
     return exchange("GET", path, null);
   }
 
+  public record IssueSop(String groupId, String sopId) {}
+
+  /** 读取已被采集指定的流程，不依赖工单池分页或待办数量。 */
+  public java.util.Set<IssueSop> issueSops() {
+    var bindings = get("/jira-issue-sops").path("bindings");
+    if (!bindings.isArray()) throw new GatewayFailure(502, "无法确认流程接单关系。");
+    var result = new java.util.HashSet<IssueSop>();
+    for (var binding : bindings) {
+      String group = binding.path("groupId").asText("");
+      String sop = binding.path("sopId").asText("");
+      if (group.isBlank() || sop.isBlank()) throw new GatewayFailure(502, "流程接单关系无效。");
+      result.add(new IssueSop(group, sop));
+    }
+    return result;
+  }
+
   /** 向网关指定路径发送 POST 请求，可传入空请求体。 */
   public JsonNode post(String path, JsonNode body) {
     return exchange("POST", path, body);

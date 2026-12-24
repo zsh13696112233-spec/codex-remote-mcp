@@ -2,7 +2,9 @@ package com.codexflow.configcenter.web;
 
 import com.codexflow.configcenter.application.JiraPagination;
 import com.codexflow.configcenter.application.WorkflowRunService;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.databind.JsonNode;
@@ -60,6 +62,14 @@ public class JiraRunController {
       @RequestParam(defaultValue = "10") int pageSize) {
     if (!groupId.isEmpty()) java.util.UUID.fromString(groupId);
     return pool.collections(groupId, sopId, kind, new JiraPagination(page, pageSize));
+  }
+
+  @DeleteMapping("/api/jira-pool/{id}")
+  public JsonNode removeIssue(
+      @PathVariable long id,
+      @RequestParam String groupId,
+      @RequestParam(defaultValue = "") String sopId) {
+    return pool.removeIssue(id, groupId, sopId);
   }
 
   @GetMapping("/api/jira-pool")

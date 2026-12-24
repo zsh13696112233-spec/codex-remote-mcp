@@ -10,8 +10,11 @@ public class DingTalkTaskBindingDirectory {
 
   private final TaskDefinitionRepository tasks;
   private final TaskLaunchStore taskLaunches;
+  private final GroupService groups;
 
-  DingTalkTaskBindingDirectory(TaskDefinitionRepository tasks, TaskLaunchStore taskLaunches) {
+  DingTalkTaskBindingDirectory(
+      TaskDefinitionRepository tasks, TaskLaunchStore taskLaunches, GroupService groups) {
+    this.groups = groups;
     this.tasks = tasks;
     this.taskLaunches = taskLaunches;
   }
@@ -41,7 +44,7 @@ public class DingTalkTaskBindingDirectory {
     var task = tasks.findById(matches.get(0).getId()).orElseThrow();
     if (task.deleted || !task.enabled || task.sop.deleted || !task.sop.enabled)
       throw new ConflictFailure("任务或 SOP 已停用。");
-    return task.sop.jiraJql == null ? null : task.id;
+    return task.consumesIssues() || groups.autoReceives(task.sop) ? task.id : null;
   }
 
   @Transactional

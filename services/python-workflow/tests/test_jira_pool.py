@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from agent_registry import AgentRegistry
 from workflow_store import WorkflowStore, utc_now
-from jira_pool import request_collection, collection, reserve, bind, cancel, record_rework, rework_history, board
+from jira_pool import collection, reserve, bind, cancel, record_rework, rework_history, board
 
 
 class PoolTests(unittest.TestCase):
@@ -25,12 +25,12 @@ class PoolTests(unittest.TestCase):
 
     def batch(self, keys, source='schedule'):
         request = str(uuid.uuid4())
-        body = {'requestId': request, 'taskDefinitionId': self.task, 'groupId': self.group,
-                'source': source, 'jira': self.config, 'name': '测试任务'}
-        request_collection(self.store, body)
-        self.assertEqual(request_collection(self.store, body)['requestId'], request)
+        # 模拟升级前就绪的派发快照。新请求已不再通过账号查询生成候选。
         with self.store._connect() as db:
-            db.execute("UPDATE jira_collections SET state='ready',server_key='http://jira.test',account_id='bot',account_alias='bot',count=? WHERE request_id=?", (len(keys), request))
+            db.execute("""INSERT INTO jira_collections(request_id,task_id,group_id,name,source,config_json,
+                state,created_at,server_key,account_id,account_alias,count)
+                VALUES (?,?,?,'测试任务',?,?,'ready',?,'http://jira.test','bot','bot',?)""",
+                (request, self.task, self.group, source, json.dumps(self.config, sort_keys=True), utc_now(), len(keys)))
             for key in keys:
                 db.execute("INSERT INTO jira_pool_items(request_id,server_key,issue_key,title) VALUES(?,'http://jira.test',?,'标题')", (request, key))
         return request
@@ -61,6 +61,41 @@ class PoolTests(unittest.TestCase):
         with patch('jira_pool.collection_page_rows', side_effect=AssertionError('unexpected history query')):
             actual = board(self.store, page=2, limit=1, include_collections=False)
         self.assertEqual(actual, {**expected, 'collections': [], 'collectionPagination': {}})
+
+    def test_board_page_keeps_independent_status_title_people_and_details(self):
+        sop, other = str(uuid.uuid4()), str(uuid.uuid4())
+        first = self.batch(['TEST-1', 'TEST-2'])
+        second = self.batch(['TEST-1'])
+        third = self.batch(['TEST-1'])
+        removed = self.batch(['TEST-1'])
+        with self.store._connect() as db:
+            for request, scope, title, finished, collected, details in [
+                (first, sop, '旧标题', '2026-01-01', '2026-01-03', {'priority': 'P1', 'classificationReason': '当前分类'}),
+                (second, sop, '新标题', '2026-01-02', '2026-01-02', {}),
+                (third, other, '另一流程', '2026-01-02', '2026-01-04',
+                 {'jiraStatus': {'name': '验收'}, 'classificationReason': '另一分类', 'projectProfileName': '其他资料'}),
+                (removed, sop, '已移除', '2026-01-05', '2026-01-05', {'priority': 'P0'}),
+            ]:
+                db.execute('UPDATE jira_collections SET sop_id=?,finished_at=? WHERE request_id=?',
+                           (scope, finished, request))
+                db.execute("""UPDATE jira_pool_items SET title=?,people_json=?,details_json=?,details_checked_at=?
+                    WHERE request_id=? AND issue_key='TEST-1'""",
+                    (title, json.dumps({'collectedAt': collected}), json.dumps(details), finished, request))
+            db.execute("UPDATE jira_pool_items SET state='consumed' WHERE request_id<>?", (first,))
+            db.execute("UPDATE jira_pool_items SET removed=1 WHERE request_id=?", (removed,))
+
+        page = board(self.store, page=2, limit=1, include_collections=False)
+        item = page['items'][0]
+        self.assertEqual((page['total'], item['issue_key'], item['request_id']), (2, 'TEST-1', first))
+        self.assertEqual((item['title'], item['people']['collectedAt'], item['priority']),
+                         ('另一流程', '2026-01-04', 'P1'))
+        scoped = board(self.store, sop_id=sop, task='新标题', page=1, limit=1)
+        item = scoped['items'][0]
+        self.assertEqual((scoped['total'], item['request_id'], item['title']), (1, first, '新标题'))
+        self.assertEqual((item['people']['collectedAt'], item['jiraStatus']['name']), ('2026-01-03', '验收'))
+        self.assertEqual(item['classificationReason'], '当前分类')
+        self.assertNotIn('projectProfileName', item)
+        self.assertEqual((item['queued_at'], item['collected_at']), ('2026-01-01', '2026-01-02'))
 
     def test_project_executor_counts_follow_matching_source_groups_across_pages(self):
         other_group, other_sop = str(uuid.uuid4()), str(uuid.uuid4())
@@ -452,6 +487,58 @@ class PoolTests(unittest.TestCase):
         request = self.batch(['TEST-1', 'TEST-2'], 'web')
         self.assertIsNotNone(reserve(self.store, request, str(uuid.uuid4())))
         self.assertIsNone(reserve(self.store, request, str(uuid.uuid4())))
+
+    def test_remove_only_selected_group_and_sop(self):
+        from jira_pool import remove_issue
+        a, b, other = [self.batch(['TEST-1']) for _ in range(3)]
+        sop, second, group = [str(uuid.uuid4()) for _ in range(3)]
+        with self.store._connect() as db:
+            db.execute('UPDATE jira_collections SET sop_id=? WHERE request_id=?', (sop, a))
+            db.execute('UPDATE jira_collections SET sop_id=? WHERE request_id=?', (second, b))
+            db.execute('UPDATE jira_collections SET group_id=? WHERE request_id=?', (group, other))
+        row = board(self.store, group_id=self.group, sop_id=sop)['items'][0]
+        self.assertEqual(row['removeScope'], {'groupId': self.group, 'sopId': sop})
+        remove_issue(self.store, row['id'], self.group, sop)
+        self.assertFalse(board(self.store, group_id=self.group, sop_id=sop)['items'])
+        self.assertEqual(collection(self.store, b)['pending'], 1)
+        remove_issue(self.store, row['id'], self.group)
+        self.assertFalse(board(self.store, group_id=self.group)['items'])
+        self.assertEqual(board(self.store)['items'][0]['id'], row['id'])
+        self.assertEqual(collection(self.store, other)['pending'], 1)
+
+    def test_remove_protects_claim_and_preserves_finished_statistics(self):
+        from jira_pool import remove_issue
+        from jira_statistics import statistics
+        self.bind_run(self.batch(['TEST-1']), 'first')
+        item = board(self.store)['items'][0]
+        self.assertIsNone(item['removeScope'])
+        with self.assertRaises(RuntimeError):
+            remove_issue(self.store, item['id'], self.group)
+        with self.store._connect() as db:
+            db.execute("UPDATE workflows SET status='completed',finished_at=? WHERE workflow_id='first'", (utc_now(),))
+            db.execute("INSERT INTO workflow_machine_claims VALUES('s','first',?,'review')", (utc_now(),))
+        with self.assertRaises(RuntimeError):
+            remove_issue(self.store, item['id'], self.group)
+        with self.store._connect() as db:
+            db.execute("DELETE FROM workflow_machine_claims WHERE workflow_id='first'")
+        before = statistics(self.store)['summary']
+        self.assertEqual(before['total'], 1)
+        remove_issue(self.store, item['id'], self.group)
+        self.assertFalse(board(self.store)['items'])
+        self.assertEqual(statistics(self.store)['summary'], before)
+        self.batch(['TEST-1'])
+        self.assertEqual(board(self.store)['items'][0]['executionCount'], 1)
+
+    def test_remove_legacy_item_by_frozen_sop(self):
+        from jira_pool import remove_issue
+        sop = str(uuid.uuid4())
+        self.bind_run(self.batch(['TEST-1']), 'first', 'completed')
+        self.store.register_task_bindings(self.task, ['first'], {'first': {'sopId': sop, 'sopName': '修复'}})
+        with self.store._connect() as db:
+            db.execute("INSERT INTO workflow_allocations(workflow_id,group_id) VALUES('first',?)", (self.group,))
+        row = board(self.store, sop_id=sop)['items'][0]
+        self.assertTrue(remove_issue(self.store, row['id'], self.group, sop)['removed'])
+        self.assertFalse(board(self.store, sop_id=sop)['items'])
 
     def test_cancel_preserves_records(self):
         request = self.batch(['TEST-1'])
@@ -909,47 +996,7 @@ if __name__ == '__main__':
     unittest.main()
 
 
-class CollectionTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock
-        self.tmp=tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.store=WorkflowStore(Path(self.tmp.name)/'pool.db')
-        self.gateway=SimpleNamespace(store=self.store,orchestrator=object())
-        self.agent=SimpleNamespace(cwd='C:\\work')
-        self.client=AsyncMock()
-        self.client.__aenter__.return_value=self.client
-        self.request=str(uuid.uuid4())
-        from tests.test_jira_accounts import seed_account
-        self.group = str(uuid.uuid4())
-        self.connection = seed_account(self.store, self.group, 'user-1')
-        from jira_pool import sync_polling
-        sync_polling(self.store, {'tasks': [{'taskDefinitionId': str(uuid.uuid4()), 'groupId': self.group, 'name': '测试', 'jira': {'jql': 'project = TEST AND assignee = currentUser()', 'connectionId': self.connection}}]})
-        with self.store._connect() as db:
-            self.request = db.execute("SELECT request_id FROM jira_collections WHERE source='poll'").fetchone()[0]
-
-    async def test_complete_pages_only_and_identity_saved_without_credentials(self):
-        from unittest.mock import patch
-        from jira_pool import collect
-        from jira_http import JiraClient, people
-        with patch.object(JiraClient, 'identity', return_value='user-1'), patch.object(JiraClient, 'developer_field', return_value=None), patch.object(JiraClient, 'search', side_effect=[{'TEST-1':('标题',people({},None),{'issueType':None,'priority':None})},{}]):
-            await collect(self.gateway,self.request)
-        self.assertEqual(collection(self.store,self.request)['state'],'ready')
-        with self.store._connect() as db:
-            row=dict(db.execute('SELECT * FROM jira_collections').fetchone())
-        self.assertEqual(row['account_id'],'user-1')
-        self.assertNotIn('fixture-secret',str(row))
-
-    async def test_failure_after_first_page_does_not_publish_partial_candidates(self):
-        from unittest.mock import patch
-        from jira_pool import collect
-        from jira_http import JiraClient, JiraHttpError, people
-        with patch.object(JiraClient,'identity',return_value='user-1'), patch.object(JiraClient,'developer_field',return_value=None), patch.object(JiraClient,'search',side_effect=[{'TEST-1':('标题',people({},None),{'issueType':None,'priority':None})},JiraHttpError('连接失败')]):
-            await collect(self.gateway,self.request)
-        self.assertEqual(collection(self.store,self.request)['state'],'failed')
-        self.assertEqual(collection(self.store,self.request)['pending'],0)
-
+class CollectionTests(unittest.TestCase):
     def test_bound_query_preserves_full_conditions_and_order(self):
         from jira_runtime import including_query
         query='project = TEST AND assignee = currentUser() AND "处理角色" = "Planner" ORDER BY created ASC'

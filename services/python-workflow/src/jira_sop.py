@@ -29,6 +29,13 @@ def initialize(db):
         if column not in columns:
             db.execute(f'ALTER TABLE jira_collections ADD COLUMN {column} TEXT')
     db.execute('CREATE INDEX IF NOT EXISTS idx_jira_collection_sop ON jira_collections(sop_id,group_id)')
+    # 只在首次建表时恢复历史分配，重启不能恢复已删除流程的接单关系。
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_issue_sops'").fetchone():
+        db.execute('''CREATE TABLE project_issue_sops (
+            group_id TEXT NOT NULL, sop_id TEXT NOT NULL, PRIMARY KEY(group_id,sop_id))''')
+        db.execute('''INSERT INTO project_issue_sops
+            SELECT DISTINCT group_id,sop_id FROM jira_collections
+            WHERE source='intake' AND sop_id IS NOT NULL AND group_id IS NOT NULL''')
     # 分发中心按稳定时间顺序翻页，索引同时覆盖分组和 SOP 筛选。
     db.execute('''CREATE INDEX IF NOT EXISTS idx_jira_collection_page
         ON jira_collections(created_at,request_id,group_id,sop_id)''')
@@ -54,36 +61,19 @@ def context(db, workflow_id):
 
 
 def current_sources_for_page(db, rows, group):
-    """在当前页涉及的采集范围内，分别读取最近成功批次和最新一次采集状态。"""
+    """只展示采集 SOP 当前仍待处理的来源，旧账号采集仅供历史查询。"""
     if not rows:
         return {}
     placeholders = ','.join('(?,?)' for _ in rows)
     keys = [value for row in rows for value in (row['server_key'], row['issue_key'])]
     matches = db.execute(f"""
-        WITH page(server_key,issue_key) AS (VALUES {placeholders}),
-        page_scopes AS (
-            SELECT DISTINCT s.task_id,s.group_id,s.sop_id,s.config_json FROM page
-            CROSS JOIN jira_pool_items p USING(server_key,issue_key)
-            JOIN jira_collections c USING(request_id)
-            JOIN jira_polling_scopes s ON s.task_id=c.task_id AND s.group_id=c.group_id
-                AND s.sop_id IS c.sop_id AND s.config_json=c.config_json
-            WHERE c.source='poll' AND c.state='ready' AND (?='' OR s.group_id=?)),
-        batches AS (
-            SELECT DISTINCT
-                (SELECT x.request_id FROM jira_collections x WHERE x.task_id=s.task_id
-                    AND x.group_id=s.group_id AND x.sop_id IS s.sop_id AND x.config_json=s.config_json
-                    AND x.source='poll' AND x.state='ready'
-                    ORDER BY x.finished_at DESC,x.rowid DESC LIMIT 1) AS request_id,
-                (SELECT x.state FROM jira_collections x WHERE x.task_id=s.task_id
-                    AND x.group_id=s.group_id AND x.sop_id IS s.sop_id AND x.config_json=s.config_json
-                    AND x.source='poll' ORDER BY x.created_at DESC,x.rowid DESC LIMIT 1) AS collectionState
-            FROM page_scopes s)
+        WITH page(server_key,issue_key) AS (VALUES {placeholders})
         SELECT p.server_key,p.issue_key,c.task_id AS taskId,c.name,c.group_id AS groupId,
-            c.sop_id AS sopId,c.sop_name AS sopName,c.finished_at AS checkedAt,b.collectionState
-        FROM batches b CROSS JOIN jira_collections c USING(request_id)
-        JOIN jira_pool_items p USING(request_id)
-        WHERE (p.server_key,p.issue_key) IN (SELECT server_key,issue_key FROM page)
-        ORDER BY c.name,c.task_id""", (*keys, group, group))
+            c.sop_id AS sopId,c.sop_name AS sopName,c.finished_at AS checkedAt,c.state AS collectionState
+        FROM page CROSS JOIN jira_pool_items p USING(server_key,issue_key) JOIN jira_collections c USING(request_id)
+        WHERE c.source='intake' AND p.removed=0 AND p.state='pending' AND c.sop_id IS NOT NULL
+            AND (?='' OR c.group_id=?)
+        ORDER BY name,taskId""", (*keys, group, group))
     sources = {}
     for match in matches:
         source = dict(match)

@@ -214,7 +214,7 @@ class WaitStore:
             node = connection.execute("SELECT * FROM workflow_nodes WHERE workflow_id=? AND node_id=?", (workflow_id, gate["completed_node_id"])).fetchone()
             target = self._node_dispatch_spec(node, already_dispatched=True)
             from workflow_jira import node_instruction
-            target["jiraInstruction"] = node_instruction(connection, workflow_id)
+            target["jiraInstruction"] = node_instruction(connection, workflow_id, self.get_spec(workflow_id))
             runtime = connection.execute("SELECT cwd,model FROM workflow_node_runtime WHERE workflow_id=? AND node_id=? AND attempt_number=?", (workflow_id, node["node_id"], node["attempt_count"])).fetchone()
             if runtime:
                 target.update(cwd=runtime["cwd"] or target["cwd"], model=runtime["model"] or target["model"])

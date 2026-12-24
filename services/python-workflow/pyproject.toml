@@ -20,6 +20,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
+packages = ["project_scripts"]
 package-dir = {"" = "src"}
 py-modules = [
   "mcp_file_transfer",
@@ -40,6 +41,9 @@ py-modules = [
   "workflow_allocation",
   "workflow_jira",
   "jira_runtime",
+  "project_runtime",
+  "project_intake",
+  "project_profiles",
   "jira_routes",
   "jira_pool",
   "jira_pagination",
@@ -47,6 +51,9 @@ py-modules = [
   "jira_accounts",
   "jira_options",
   "jira_http",
-  "jira_issue_details",
+  "jira_collection_status",
   "workflow_input_images",
 ]
+
+[tool.setuptools.package-data]
+project_scripts = ["jira.ps1"]

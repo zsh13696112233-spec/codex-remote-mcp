@@ -120,7 +120,7 @@ function machineDetailReadOnly(a){
     <section class="machine-detail-section"><h3>基本信息</h3><dl>
       <dt>地址</dt><dd>${esc(a.ip)}:${a.port}</dd>
       ${executor?`<dt>分组</dt><dd>${esc(groupState.items.find(g=>g.id===a.groupId)?.name||'分组不可用')}</dd>`:''}
-      <dt>工作目录</dt><dd>${esc(a.defaultCwd||'尚未配置')}</dd>
+      <dt>${executor?'备用工作目录':'工作目录'}</dt><dd>${esc(a.defaultCwd||'尚未配置')}</dd>
       <dt>角色</dt><dd>${a.capabilities.map(c=>c==='supervisor'?'主监督机':'执行机').join(' / ')}</dd>
     </dl></section>
     <section class="machine-detail-section"><h3>运行状态</h3><dl>
@@ -241,7 +241,7 @@ function openMachine(a,role='executor'){
   const title=a?'编辑机器':role==='supervisor'?'添加全局主监督机':'添加项目组执行机';
   let dialog=document.querySelector('#machineDialog');
   if(!dialog){dialog=document.createElement('dialog');dialog.id='machineDialog';document.body.append(dialog)}
-  dialog.innerHTML=`<form><button type="button" class="dialog-close" data-dialog-close aria-label="关闭弹窗" title="关闭">×</button><h2>${title}</h2>${!a?'<label>备注<input name="remark" maxlength="200" placeholder="可选，最多 100 个字符"></label>':''}<label>IP 地址<input name="ip" required maxlength="45" value="${esc(a?.ip||'')}"></label><label>执行服务端口<input name="port" type="number" min="1" max="65535" required value="${a?.port||4500}"></label><label>工作目录<input name="workingDirectory" required maxlength="1000" value="${esc(a?.defaultCwd||'')}" placeholder="执行服务账号可访问的绝对目录"></label><label data-executor-group>执行机分组<select name="groupId">${groups.map(g=>`<option value="${esc(g.id)}" ${g.id===(a?.groupId||groupId)?'selected':''}>${esc(g.name)}</option>`).join('')}</select></label>${a?`<label>机器职责<select name="machineRole"><option value="supervisor" ${a.capabilities.includes('supervisor')?'selected':''}>主监督</option><option value="executor" ${a.capabilities.includes('executor')?'selected':''}>执行机（按组分配）</option></select></label>`: ''}<fieldset><legend>Skill 安装设置</legend><label class="check"><input type="checkbox" name="skillEnabled" ${a?.skillInstallation?.enabled?'checked':''}>允许向这台执行机下发 Skill</label><label>执行机上的 Skill 安装目录<input name="skillRoot" maxlength="1024" value="${esc(a?.skillInstallation?.root||'')}" placeholder="填写执行服务可识别的绝对目录"></label><p class="machine-muted">保存后持续有效，无需重启。目录须预先存在，安装仍受执行机写权限限制。保存后可在机器详情检测目录。</p></fieldset><p role="alert" class="machine-error"></p><footer><button type="button" data-close-machine>取消</button><button type="submit" class="primary">保存</button></footer></form>`;
+  dialog.innerHTML=`<form><button type="button" class="dialog-close" data-dialog-close aria-label="关闭弹窗" title="关闭">×</button><h2>${title}</h2>${!a?'<label>备注<input name="remark" maxlength="200" placeholder="可选，最多 100 个字符"></label>':''}<label>IP 地址<input name="ip" required maxlength="45" value="${esc(a?.ip||'')}"></label><label>执行服务端口<input name="port" type="number" min="1" max="65535" required value="${a?.port||4500}"></label><label><span data-directory-label></span><input name="workingDirectory" required maxlength="1000" value="${esc(a?.defaultCwd||'')}"></label><label data-executor-group>执行机分组<select name="groupId">${groups.map(g=>`<option value="${esc(g.id)}" ${g.id===(a?.groupId||groupId)?'selected':''}>${esc(g.name)}</option>`).join('')}</select></label>${a?`<label>机器职责<select name="machineRole"><option value="supervisor" ${a.capabilities.includes('supervisor')?'selected':''}>主监督</option><option value="executor" ${a.capabilities.includes('executor')?'selected':''}>执行机（按组分配）</option></select></label>`: ''}<fieldset><legend>Skill 安装设置</legend><label class="check"><input type="checkbox" name="skillEnabled" ${a?.skillInstallation?.enabled?'checked':''}>允许向这台执行机下发 Skill</label><label>执行机上的 Skill 安装目录<input name="skillRoot" maxlength="1024" value="${esc(a?.skillInstallation?.root||'')}" placeholder="填写执行服务可识别的绝对目录"></label><p class="machine-muted">保存后持续有效，无需重启。目录须预先存在，安装仍受执行机写权限限制。保存后可在机器详情检测目录。</p></fieldset><p role="alert" class="machine-error"></p><footer><button type="button" data-close-machine>取消</button><button type="submit" class="primary">保存</button></footer></form>`;
   dialog.querySelector('[data-close-machine]').onclick=()=>dialog.close();
   const mcpSettings=a?.mcpInstallation||{};
   const mcpFields=document.createElement('fieldset');
@@ -250,6 +250,8 @@ function openMachine(a,role='executor'){
   const machineForm=dialog.querySelector('form');
   const updateGroupChoice=()=>{
     const executor=(a?machineForm.elements.machineRole.value:role)==='executor';
+    machineForm.querySelector('[data-directory-label]').textContent=executor?'备用工作目录':'工作目录';
+    machineForm.elements.workingDirectory.placeholder=executor?'资料卡片未指定目录时使用，如 D:\\work':'执行服务账号可访问的绝对目录';
     machineForm.elements.groupId.disabled=!executor;
     machineForm.elements.groupId.required=executor;
     machineForm.querySelector('[data-executor-group]').hidden=!executor;

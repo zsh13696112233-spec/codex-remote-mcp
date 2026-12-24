@@ -140,11 +140,11 @@ class JiraCommandError(RuntimeError):
     """命令已返回退出码；失败不等于仍在远程运行。"""
 
 
-async def powershell(client, code, cwd, *, cap=4096):
+async def powershell(client, code, cwd, *, cap=4096, sandbox_policy=None):
     result = await client.request("command/exec", {
         "command": [POWERSHELL, "-NoProfile", "-NonInteractive", "-EncodedCommand",
                     base64.b64encode((PROCESS_ENVIRONMENT + code).encode("utf-16-le")).decode()],
-        "cwd": cwd, "sandboxPolicy": {"type": "dangerFullAccess"},
+        "cwd": cwd, "sandboxPolicy": sandbox_policy or {"type": "dangerFullAccess"},
         "timeoutMs": 30000, "outputBytesCap": cap,
     })
     if isinstance(result, dict) and type(result.get("exitCode")) is int and result["exitCode"] not in {0, 124, 125}:
@@ -172,7 +172,7 @@ $root=Join-Path $base 'CodexFlowJira'
 $target=Join-Path $root $runId
 """
 
-INITIALIZE_SCRIPT = r"""
+INIT_RUN_DIRECTORY = r"""
 # 使用当前 PowerShell 7 自带模块，避免继承其他版本的模块搜索路径。
 Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
 $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -193,6 +193,9 @@ foreach ($file in @('account.json','jira.ps1')) {
   $path=Join-Path $target $file
   if (Test-Path -LiteralPath $path) { Check-Path $path }
 }
+"""
+
+INITIALIZE_SCRIPT = INIT_RUN_DIRECTORY + r"""
 $cli=Get-Command jira_cli -CommandType Application -ErrorAction Stop
 if (!$cli.Path) { throw 'cli' }
 Write-Output $target
@@ -257,10 +260,10 @@ def local_launcher(alias, read_only):
             + "$supervisorReadOnly=$" + ("true" if read_only else "false") + "\n" + LAUNCHER)
 
 
-def client_for(orchestrator, agent):
+def client_for(orchestrator, agent, cwd=None):
     if not agent.enabled or not agent.allow_full_access:
         raise PermissionError("Jira CLI 固定命令需要机器已启用并授权完全访问。")
-    if not agent.cwd or not PureWindowsPath(agent.cwd).is_absolute():
+    if not PureWindowsPath(cwd or agent.cwd or "").is_absolute():
         raise ValueError("当前 Jira CLI 适配需要 Windows 机器及其已登记工作目录。")
     return orchestrator._client_factory(agent.url, token=orchestrator._resolve_agent_token(agent), request_timeout_sec=40)
 
@@ -363,9 +366,9 @@ if ($id -cne $expected[1]) { throw 'identity mismatch' }
         raise RuntimeError("执行机 Jira 入口准备失败，请核对本地账号服务地址、实际身份、CLI、连接和授权；未启动业务步骤。") from None
 
 
-async def cleanup(orchestrator, agent_id, workflow_id, launcher_path=None):
+async def cleanup(orchestrator, agent_id, workflow_id, launcher_path=None, *, cwd=None):
     agent = orchestrator.get_agent(agent_id)
-    async with client_for(orchestrator, agent) as client:
+    async with client_for(orchestrator, agent, cwd) as client:
         expected = ("$expected=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"
                     + base64.b64encode(str(PureWindowsPath(launcher_path).parent).encode()).decode()
                     + "'))\nif ($target -ne $expected) { exit 1 }\n") if launcher_path else ""
@@ -379,7 +382,7 @@ try {
   Write-Output 'CLEARED'
 } catch { exit 1 }
 """)
-        if await powershell(client, code, agent.cwd) != "CLEARED":
+        if await powershell(client, code, cwd or agent.cwd) != "CLEARED":
             raise RuntimeError("本轮 Jira 账号清理未确认。")
 
 

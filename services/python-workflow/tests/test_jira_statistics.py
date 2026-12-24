@@ -17,7 +17,7 @@ class StatisticsTests(unittest.TestCase):
         self._connect = self.connect
         with self.connect() as db:
             db.executescript('''
-              CREATE TABLE jira_pool_items(id INTEGER PRIMARY KEY,server_key TEXT,issue_key TEXT,request_id TEXT,title TEXT,people_json TEXT);
+              CREATE TABLE jira_pool_items(id INTEGER PRIMARY KEY,server_key TEXT,issue_key TEXT,request_id TEXT,title TEXT,people_json TEXT,removed INTEGER NOT NULL DEFAULT 0);
               CREATE TABLE jira_collections(request_id TEXT,group_id TEXT,finished_at TEXT);
               CREATE TABLE workflow_jira_runs(workflow_id TEXT,server_key TEXT,issue_key TEXT);
               CREATE TABLE workflows(workflow_id TEXT,status TEXT,finished_at TEXT,termination_json TEXT,spec_json TEXT,spec_zlib BLOB,jira_context_json TEXT);

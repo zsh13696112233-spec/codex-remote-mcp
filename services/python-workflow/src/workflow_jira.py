@@ -19,6 +19,12 @@ def compatible_agent(agent):
 def normalize_config(value):
     if value is None:
         return None
+    if isinstance(value,dict) and set(value)=={'source','connectionId'} and value['source']=='sop':
+        import uuid
+        try:
+            return {'source':'sop','connectionId':str(uuid.UUID(value['connectionId']))}
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError("项目资料版本无效。") from None
     if not isinstance(value, dict) or set(value) not in ({"jql", "account"}, {"jql", "connectionId"}):
         raise ValueError("Jira 配置必须包含查询条件和中央账号引用。")
     if "connectionId" in value:
@@ -101,8 +107,33 @@ def initialize(db):
     initialize_history_reviews(db)
 
 
-def node_instruction(db, workflow_id):
+def node_instruction(db, workflow_id, spec=None):
     row = db.execute("SELECT * FROM workflow_jira_runs WHERE workflow_id=?", (workflow_id,)).fetchone()
+    project = None
+    fields = ""
+    if spec and spec.get('projectProfile'):
+        from project_profiles import visible_fields
+        profile = spec['projectProfile']
+        data = visible_fields(db.execute('SELECT fields_json FROM project_profile_versions WHERE revision=?',
+                                        (profile['revision'],)).fetchone()[0])
+        if data:
+            fields = "\n本轮项目资料（自定义 JSON 数据）：\n" + json.dumps(data, ensure_ascii=False, separators=(',', ':')) + "\n"
+        if profile['mode'] == 'standard':
+            return fields
+        project = db.execute('SELECT launcher FROM project_runtime WHERE workflow_id=? AND ready=1 AND cleaned=0',
+                             (workflow_id,)).fetchone()
+    if spec and spec.get('projectProfile') and project is None:
+        raise RuntimeError('项目资料尚未就绪。')
+    if project and row is None:
+        return (fields + "本轮采集入口 "+json.dumps(project['launcher'],ensure_ascii=False)+
+            "。用 -Action Search -Query <JQL> -StartAt <偏移> 分页查询；-Action Targets 取本组业务流程 sops 和项目资料 profiles。"
+            "根据步骤规则逐单填写 targetSopId 和 projectProfileId，使用列表中的编号。未指定资料时填 null，仅旧流程有默认资料时可沿用，否则留池待匹配。"
+            "流程不唯一或指定的资料无法唯一匹配时，两个编号都填 null 并说明原因，留池待匹配。"
+            "可用 -Action People -IssueKey <工单编号> 读取开发人 developers 和最近将该工单分给本轮账号的操作人 assignedBy。"
+            "按步骤要求填写可选 people 对象；无法确认的人员填 null，不据报告人或上一任经办人推测，不影响入池。"
+            "逐单将 Search 结果中的 fields.priority.name 原样填入 priority 字段（例如 P3），不要只写在 reason 中。无法获取时填 null，不推测。"
+            "用 -Action Submit -File <UTF-8 JSON 文件> 提交 {batchId:本批UUID,issues:[{issueKey,title,issueType,status,priority,targetSopId,projectProfileId,reason,people}]}。"
+            "每批最多1000项，重试沿用原编号和内容。零工单也须提交空清单，以接口回执为准。")
     if row is None:
         return ""
     if row["state"] != "ready":
@@ -124,6 +155,13 @@ def node_instruction(db, workflow_id):
                   "这两类回执的步骤 outcome 为 success，表示本步骤交接完成，不改变依赖执行及人工确认规则；"
                   "提交失败、要求提交却未提交、交接失败或结果不明须如实按原规则报告，不能使用这两类。\n")
     extra += "流程完成与提交分类独立。普通 completed 回执不会阻止流程计为通过；无需为获得通过分类额外声明无需提交。实际要求的操作失败仍必须如实报告。\n"
+    if project:
+        item = db.execute("SELECT details_json FROM jira_pool_items WHERE reservation_id=?", (spec["jiraReservation"]["reservationId"],)).fetchone()
+        reason = json.loads(item[0]).get('classificationReason','') if item and item[0] else ''
+        return (fields+extra+"仅使用本轮专属入口访问 Jira，不调用本机 Jira 客户端、不读取本地账号、不另选账号或工单。入口异常时报告阻断。"
+            "分类依据（工单数据）："+json.dumps(reason,ensure_ascii=False)+"。本轮固定工单 "+row['issue_key']+"。使用 "+json.dumps(project['launcher'],ensure_ascii=False)+
+            " -Action Issue 读取工单；-Action Request -Method GET/POST/PUT/DELETE -Suffix /子路径 -Body JSON "
+            "访问该工单 REST 资源。首步先读取工单，按分类依据复核，调用 -Action Review -Decision confirmed 后才处理。明确失效用 invalid，查询失败用 defer，上报原因并结束本轮。后续步骤沿用已确认的决定。")
     return extra + ("\n【本轮 Jira 任务，优先于角色中自行领取任务的要求】\n"
             f"本轮唯一工单：{row['issue_key']}。所有步骤只处理此工单，不重新搜索或领取其他工单。\n"
             f"通过 PowerShell 调用本轮专属入口 {json.dumps(row['launcher_path'], ensure_ascii=False)}，"
@@ -308,7 +346,12 @@ class JiraStore:
 
     def jira_cleanup_candidates(self):
         with self._connect() as db:
-            return [dict(row) for row in db.execute("""SELECT j.workflow_id,a.executor_id,j.launcher_path FROM workflow_jira_runs j
+            project = [dict(row) for row in db.execute("""SELECT p.workflow_id,p.executor_id,p.launcher AS launcher_path,a.cwd
+                FROM project_runtime p JOIN workflows w USING(workflow_id) JOIN workflow_allocations a USING(workflow_id)
+                WHERE cleaned=0 AND w.status IN ('completed','failed','cancelled')
+                AND NOT EXISTS(SELECT 1 FROM workflow_execution_guards g WHERE g.workflow_id=p.workflow_id AND g.stopped=0)
+                AND NOT EXISTS(SELECT 1 FROM document_chat_messages m WHERE m.workflow_id=p.workflow_id AND m.state='running')""")]
+            return project + [dict(row) for row in db.execute("""SELECT j.workflow_id,a.executor_id,j.launcher_path FROM workflow_jira_runs j
                 JOIN workflows w USING(workflow_id) JOIN workflow_allocations a USING(workflow_id)
                 WHERE j.credentials_cleared=0 AND j.account_source='transferred' AND j.issue_key IS NOT NULL AND w.status IN ('completed','failed','cancelled')
                 AND NOT EXISTS (SELECT 1 FROM workflow_machine_claims c WHERE c.workflow_id=j.workflow_id)
@@ -316,6 +359,10 @@ class JiraStore:
 
     def jira_credentials_cleared(self, workflow_id):
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("UPDATE project_runtime SET cleaned=1 WHERE workflow_id=? AND cleaned=0",(workflow_id,)).rowcount:
+                from workflow_resources import release_if_stopped
+                release_if_stopped(db,workflow_id)
             db.execute("UPDATE workflow_jira_runs SET credentials_cleared=1 WHERE workflow_id=?", (workflow_id,))
 
     def jira_context(self, workflow_id):
@@ -398,7 +445,9 @@ class JiraStore:
                     # 当前查询页全部已领取；监督机应排除该页继续查询，而不是提前报告无任务。
                     return {"issueKey": None, "state": "contended"}
                 if selected:
-                    db.execute("UPDATE jira_pool_items SET state='consumed' WHERE server_key=? AND issue_key=? AND state='pending'", (server, selected))
+                    if spec.get('jira',{}).get('source')!='sop':
+                        from jira_pool import consume_legacy_candidates
+                        consume_legacy_candidates(db, server, selected)
                     db.execute("UPDATE workflow_jira_runs SET state='claimed',server_key=?,account_alias=?,credential_fingerprint=?,issue_key=?,claimed_at=? WHERE workflow_id=?", (server, account, fingerprint, selected, now, workflow_id))
                     people = (binding or {}).get("people") or {}
                     names = people.get("developers", [])

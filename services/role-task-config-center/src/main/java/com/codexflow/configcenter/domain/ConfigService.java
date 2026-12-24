@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,7 +22,7 @@ import tools.jackson.databind.node.ObjectNode;
 public class ConfigService {
 
   private static final Set<String> SUPPORTED_MODELS =
-      Set.of("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra");
+      Set.of("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra");
   private static final Set<String> EXECUTOR_TYPES = Set.of("local", "remote");
   private static final Set<String> ADVANCE_MODES = Set.of("automatic", "semi_automatic");
   private static final String JIRA_VALUE_PATTERN =
@@ -63,6 +64,7 @@ public class ConfigService {
   private final DingTalkTargetDirectory dingtalkTargets;
   private final String defaultModel;
   private final TaskScheduleStore schedules;
+  private final ApplicationEventPublisher events;
 
   /** 注入配置数据访问组件、JSON 映射器和默认模型配置。 */
   ConfigService(
@@ -74,6 +76,7 @@ public class ConfigService {
       DomainJsonMapper json,
       DingTalkTargetDirectory dingtalkTargets,
       TaskScheduleStore schedules,
+      ApplicationEventPublisher events,
       @Value("${codex.default-step-model:gpt-6.1-sol}") String defaultModel) {
     this.roles = roles;
     this.groups = groups;
@@ -84,6 +87,7 @@ public class ConfigService {
     this.dingtalkTargets = dingtalkTargets;
     this.defaultModel = defaultModel;
     this.schedules = schedules;
+    this.events = events;
   }
 
   /** 按可选关键字查询角色列表。 */
@@ -184,7 +188,8 @@ public class ConfigService {
     else
       values =
           sops.findByDeletedFalseAndNameContainingIgnoreCaseOrderByCreatedAtDesc(normalize(query));
-    return values.stream().map(json::sop).toList();
+    var targets = groups.issueSops();
+    return values.stream().map(sop -> json.sop(sop).put("autoReceive", targets.test(sop))).toList();
   }
 
   @Transactional(readOnly = true)
@@ -195,7 +200,8 @@ public class ConfigService {
   /** 根据 ID 获取包含完整步骤的 SOP。 */
   @Transactional(readOnly = true)
   public ObjectNode getSop(String id) {
-    return json.sop(findSop(id));
+    var sop = findSop(id);
+    return json.sop(sop).put("autoReceive", groups.autoReceives(sop));
   }
 
   /** 创建 SOP 及其全部串行步骤。 */
@@ -205,7 +211,9 @@ public class ConfigService {
     SopEntity sop = new SopEntity();
     sop.id = newId();
     applySop(sop, body);
-    return json.sop(sops.save(sop));
+    sop = sops.save(sop);
+    events.publishEvent(new JiraCollectionService.TargetsChanged());
+    return json.sop(sop).put("autoReceive", false);
   }
 
   /** 使用请求中的完整步骤集合替换现有 SOP 内容。 */
@@ -213,8 +221,26 @@ public class ConfigService {
   public ObjectNode updateSop(String id, SopSaveRequest body) {
     groups.lock();
     SopEntity sop = findSop(id);
+    boolean wasBusiness = "business".equals(sop.projectMode);
+    boolean autoReceive = groups.autoReceives(sop);
+    boolean wasTarget = sop.acceptsIssues() && sop.projectMode == null;
+    String previousGroup = sop.groupId;
     applySop(sop, body);
-    return json.sop(sops.save(sop));
+    if (autoReceive && (!sop.acceptsIssues() || sop.projectMode != null))
+      throw new ConflictFailure("自动接单流程使用工单分配的资料，不能手动挂载资料或更改接单方式。");
+    if (!sop.acceptsIssues() && tasks.existsBySopIdAndFromIssuePoolTrueAndDeletedFalse(id))
+      throw new ConflictFailure("该工作流已关联工单任务，请先更换这些任务的工作流。");
+    if (wasBusiness
+        && !"business".equals(sop.projectMode)
+        && tasks.existsBySopIdAndDeletedFalse(id))
+      throw new ConflictFailure("该工作流仍有关联的旧领取任务，不能直接改变其执行方式。");
+    events.publishEvent(new JiraCollectionService.TargetsChanged());
+    if (wasTarget
+        && previousGroup != null
+        && (!previousGroup.equals(sop.groupId) || !sop.acceptsIssues() || sop.projectMode != null))
+      groups.withdrawIntakeTarget(previousGroup, id, false);
+    sop = sops.save(sop);
+    return json.sop(sop).put("autoReceive", autoReceive);
   }
 
   /** 软删除未被有效任务定义引用的 SOP，同时保留历史任务的外键关系。 */
@@ -224,6 +250,11 @@ public class ConfigService {
     SopEntity sop = findSop(id);
     if (tasks.existsBySopIdAndDeletedFalse(id)) {
       throw new ConflictFailure("SOP 已被任务定义引用，只能停用。");
+    }
+    events.publishEvent(new JiraCollectionService.TargetsChanged());
+    if (sop.groupId != null && sop.acceptsIssues()) {
+      if (groups.hasPendingDispatch(id)) throw new ConflictFailure("该流程还有待派发请求，请等待派发结束。");
+      groups.withdrawIntakeTarget(sop.groupId, id, true);
     }
     sop.deleted = true;
     sop.enabled = false;
@@ -251,23 +282,34 @@ public class ConfigService {
     else
       values =
           tasks.findByDeletedFalseAndNameContainingIgnoreCaseOrderByCreatedAtDesc(normalize(query));
-    return values.stream().map(json::task).toList();
+    var targets = groups.issueSops();
+    return values.stream().map(task -> json.task(task, targets.test(task.sop))).toList();
+  }
+
+  private ObjectNode taskView(TaskDefinitionEntity task) {
+    return json.task(task, groups.autoReceives(task.sop));
   }
 
   /** 根据 ID 获取任务定义，历史场景允许读取已软删除记录。 */
   @Transactional(readOnly = true)
   public ObjectNode getTask(String id) {
-    return json.task(findTask(id, true));
+    return taskView(findTask(id, true));
   }
 
   /** 创建可重复运行的任务定义。 */
   @Transactional
   public ObjectNode createTask(TaskDefinitionSaveRequest body) {
+    return createTask(body, false);
+  }
+
+  @Transactional
+  public ObjectNode createTask(TaskDefinitionSaveRequest body, boolean fromIssuePool) {
     groups.lock();
     TaskDefinitionEntity task = new TaskDefinitionEntity();
     task.id = newId();
+    task.fromIssuePool = fromIssuePool;
     applyTask(task, body);
-    return json.task(tasks.save(task));
+    return taskView(tasks.save(task));
   }
 
   /** 更新未软删除的任务定义。 */
@@ -275,8 +317,10 @@ public class ConfigService {
   public ObjectNode updateTask(String id, TaskDefinitionSaveRequest body) {
     groups.lock();
     TaskDefinitionEntity task = findTaskForUpdate(id);
+    // 旧任务的领取来源保存在 SOP 上，更换 SOP 前先保留该来源。
+    task.fromIssuePool = task.usesIssuePool();
     applyTask(task, body);
-    return json.task(tasks.save(task));
+    return taskView(tasks.save(task));
   }
 
   /** 复制任务定义并将副本默认设为停用。 */
@@ -292,6 +336,7 @@ public class ConfigService {
     copy.name = source.name + "（副本）";
     copy.objective = source.objective;
     copy.sop = source.sop;
+    copy.fromIssuePool = source.usesIssuePool();
     copy.additionalNotes = source.additionalNotes;
     copy.scheduleMode = source.scheduleMode;
     copy.scheduleTime = source.scheduleTime;
@@ -300,7 +345,7 @@ public class ConfigService {
     copy.notifyDingTalk = false;
     copy.blockedNotificationGroupId = source.blockedNotificationGroupId;
     copy.enabled = false;
-    return json.task(tasks.save(copy));
+    return taskView(tasks.save(copy));
   }
 
   /** 通过设置删除标记和停用标记软删除任务定义。 */
@@ -347,6 +392,18 @@ public class ConfigService {
     if (!java.util.Set.of("fixed", "group").contains(mode))
       throw new IllegalArgumentException("调度方式无效。");
     sop.dispatchMode = mode;
+    sop.projectProfileId = normalizeNullable(body.projectProfileId());
+    sop.projectMode = body.projectMode();
+    if (sop.projectProfileId != null && sop.projectMode == null) sop.projectMode = "collector";
+    if (sop.projectMode != null) {
+      if (!"group".equals(mode)
+          || body.jira() != null
+          || !java.util.Set.of("standard", "collector", "business").contains(sop.projectMode))
+        throw new ConflictFailure("采集资料仅支持分组调度，不能同时设置旧 Jira 领取条件。");
+      if (sop.projectProfileId != null) groups.requireProfile(sop.projectProfileId, body.groupId());
+      else if ("collector".equals(sop.projectMode)) throw new ConflictFailure("采集并分类需要挂载项目资料。");
+      else if ("standard".equals(sop.projectMode)) sop.projectMode = null;
+    }
     if (body.jira() != null && !"group".equals(mode))
       throw new IllegalArgumentException("监督机统一领取 Jira 仅支持按组调度。");
     sop.jiraConnectionId = body.jira() == null ? null : body.jira().connectionId();
@@ -518,6 +575,8 @@ public class ConfigService {
     task.objective = body.objective().trim();
     task.sop = findSop(body.sopId().trim());
     GroupService.same(task.groupId, task.sop.groupId);
+    if (task.fromIssuePool && !task.sop.acceptsIssues())
+      throw new ConflictFailure("工单任务请选择同组未挂载采集资料的分组工作流。");
     task.additionalNotes = normalizeNullable(body.additionalNotes());
     if (body.enabled() != null) task.enabled = body.enabled();
     String targetId = normalizeNullable(body.dingtalkTargetId());
@@ -559,6 +618,7 @@ public class ConfigService {
         || ids.size() > 200
         || ids.stream().anyMatch(id -> id == null || id.isBlank() || id.length() > 36))
       throw new IllegalArgumentException("请选择 1 至 200 条数据。");
+    if ("sops".equals(kind)) events.publishEvent(new JiraCollectionService.TargetsChanged());
     for (String id : ids.stream().distinct().sorted().toList()) {
       switch (kind) {
         case "roles" -> {
@@ -602,12 +662,18 @@ public class ConfigService {
   }
 
   private void assignSop(SopEntity s, String id, boolean validateExisting) {
+    if (s.groupId != null && !s.groupId.equals(id) && groups.autoReceives(s))
+      throw new ConflictFailure("自动接单流程不能更改所属分组。");
+    if (validateExisting && s.projectProfileId != null)
+      groups.requireProfile(s.projectProfileId, id);
     if (validateExisting && s.jiraConnectionId != null) groups.requireJira(s.jiraConnectionId, id);
     groups.require(id);
     if (s.groupId != null && !s.groupId.equals(id) && tasks.existsBySopIdAndDeletedFalse(s.id))
       throw new ConflictFailure("SOP 已被有效任务引用，请先解除引用后再改组。");
     if (validateExisting) {
       for (SopStepEntity step : s.steps) GroupService.same(id, step.role.groupId);
+      if (s.groupId != null && !s.groupId.equals(id) && s.acceptsIssues() && s.projectMode == null)
+        groups.withdrawIntakeTarget(s.groupId, s.id, false);
       if ("fixed".equals(s.dispatchMode))
         groups.validateMachines(
             id, s.supervisorAgentId, s.steps.stream().map(n -> n.agentId).toList());

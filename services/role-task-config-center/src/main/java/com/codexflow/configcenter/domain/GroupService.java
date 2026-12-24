@@ -1,6 +1,7 @@
 package com.codexflow.configcenter.domain;
 
 import com.codexflow.configcenter.client.GatewayClient;
+import com.codexflow.configcenter.client.GatewayFailure;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +40,67 @@ public class GroupService {
     throw new ConflictFailure("所选分组不存在，请刷新分组列表。");
   }
 
+  java.util.function.Predicate<SopEntity> issueSops() {
+    java.util.Set<GatewayClient.IssueSop> targets;
+    try {
+      targets = gateway.issueSops();
+    } catch (GatewayFailure failure) {
+      throw new GatewayFailure(502, "无法确认流程接单关系，请检查网关后重试。", failure);
+    }
+    return sop ->
+        sop.acceptsIssues()
+            && sop.projectMode == null
+            && targets.contains(new GatewayClient.IssueSop(sop.groupId, sop.id));
+  }
+
+  boolean autoReceives(SopEntity sop) {
+    return sop.acceptsIssues() && sop.projectMode == null && issueSops().test(sop);
+  }
+
+  // 任务入队后可以改选其他流程，待派发请求仍属于入队时冻结的 SOP。
+  boolean hasPendingDispatch(String sopId) {
+    return jdbc.query(
+        """
+        SELECT COALESCE(s.spec_json, r.spec_json) AS spec_json
+        FROM codex_jira_requests r LEFT JOIN codex_jira_request_specs s ON s.id=r.spec_snapshot_id
+        WHERE r.state IN ('pending','waiting','dispatching')
+        """,
+        rows -> {
+          while (rows.next()) {
+            if (sopId.equals(mapper.readTree(rows.getString("spec_json")).path("sopId").asText()))
+              return true;
+          }
+          return false;
+        });
+  }
+
+  /** 在配置事务提交前撤下采集目标，接单关系仅在删除提交后的目录同步中清理。 */
+  void withdrawIntakeTarget(String groupId, String sopId, boolean deleting) {
+    validateId(groupId);
+    validateId(sopId);
+    var body =
+        mapper
+            .createObjectNode()
+            .put("groupId", groupId)
+            .put("sopId", sopId)
+            .put("operation", deleting ? "delete" : "change");
+    try {
+      gateway.post("/jira-intake-targets/withdraw", body);
+    } catch (GatewayFailure failure) {
+      if (failure.getStatusCode() == 409)
+        throw new ConflictFailure(
+            deleting ? "该流程仍有待处理或待匹配工单、预约或运行占用，暂时不能删除。" : "该流程已自动接单，不能改组或更改接单方式，请刷新流程。");
+      throw new GatewayFailure(502, "无法确认采集目标状态，请刷新后重试。", failure);
+    }
+  }
+
+  public JsonNode requireProfile(String id, String groupId) {
+    validateId(id, "请选择有效的项目资料。");
+    JsonNode profile = gateway.get("/project-profiles/" + id);
+    same(groupId, profile.path("groupId").asText());
+    return profile;
+  }
+
   public JsonNode requireJira(String id, String groupId) {
     if (id == null || id.isBlank()) throw new ConflictFailure("旧 Jira 配置未绑定中央账号，请先编辑 SOP 选择账号。");
     validateId(id);
@@ -53,10 +115,14 @@ public class GroupService {
   }
 
   public static void validateId(String id) {
+    validateId(id, "请先选择有效分组。");
+  }
+
+  private static void validateId(String id, String message) {
     if (id == null
         || !id.matches(
             "[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}"))
-      throw new IllegalArgumentException("请先选择有效分组。");
+      throw new IllegalArgumentException(message);
   }
 
   public static void validateFilter(String id) {

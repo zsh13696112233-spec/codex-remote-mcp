@@ -37,6 +37,9 @@ class DingTalkStoreIntegrationTest extends com.codexflow.configcenter.GroupedFix
   @org.springframework.test.context.bean.override.mockito.MockitoBean(name = "taskScheduler")
   org.springframework.scheduling.TaskScheduler taskScheduler;
 
+  @org.springframework.test.context.bean.override.mockito.MockitoSpyBean
+  com.codexflow.configcenter.application.JiraPoolService pool;
+
   private String lastTaskName;
 
   @Autowired com.codexflow.configcenter.domain.JiraRequestStore jiraRequests;
@@ -61,13 +64,22 @@ class DingTalkStoreIntegrationTest extends com.codexflow.configcenter.GroupedFix
                 .put("testStatus", "passed")
                 .put("executorAlias", "bot"));
     var start = message("jira-title-start-" + client);
-    assertThat(store.queueJira(client, start)).isTrue();
+    org.mockito.Mockito.doNothing().when(pool).onEnqueued(org.mockito.Mockito.any());
+    new TransactionTemplate(transactions)
+        .executeWithoutResult(
+            tx -> {
+              assertThat(store.queueJira(client, start)).isTrue();
+              org.mockito.Mockito.verify(pool, org.mockito.Mockito.never())
+                  .onEnqueued(org.mockito.Mockito.any());
+            });
     String requestId =
         jdbc.queryForObject(
             "SELECT request_id FROM codex_jira_dingtalk_requests WHERE client_id=? AND message_id=?",
             String.class,
             client,
             start.messageId());
+    org.mockito.Mockito.verify(pool)
+        .onEnqueued(new com.codexflow.configcenter.domain.JiraRequestStore.Enqueued(requestId));
     var binding =
         objectMapper
             .createObjectNode()
