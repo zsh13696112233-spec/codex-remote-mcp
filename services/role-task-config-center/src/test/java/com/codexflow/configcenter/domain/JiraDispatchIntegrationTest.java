@@ -517,30 +517,19 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
       var queuedRequest = service.runScheduled(taskId, second.token());
       assertThat(queuedRequest.path("requestId").asText()).isNotBlank();
       assertThat(runs.listRuns(taskId)).isEmpty();
-      requests.validate(queuedRequest.path("requestId").asText(), taskId);
-      jdbc.update(
-          "UPDATE codex_task_schedules SET next_at=? WHERE id=?",
-          Instant.now().minusSeconds(1),
-          id);
-      var later =
-          schedules.claimDispatches(ZonedDateTime.now(ZoneId.of("Asia/Shanghai")), 100).stream()
-              .filter(d -> d.taskId().equals(taskId))
-              .findFirst()
-              .orElseThrow();
-      assertThat(service.runScheduled(taskId, later.token()).path("requestId").asText())
-          .isEqualTo(queuedRequest.path("requestId").asText());
-      requests.collectionReady(queuedRequest.path("requestId").asText());
-      jdbc.update(
-          "UPDATE codex_task_schedules SET next_at=? WHERE id=?",
-          Instant.now().minusSeconds(1),
-          id);
-      var afterCollection =
-          schedules.claimDispatches(ZonedDateTime.now(ZoneId.of("Asia/Shanghai")), 100).stream()
-              .filter(d -> d.taskId().equals(taskId))
-              .findFirst()
-              .orElseThrow();
-      assertThat(service.runScheduled(taskId, afterCollection.token()).path("requestId").asText())
-          .isNotEqualTo(queuedRequest.path("requestId").asText());
+      String requestId = queuedRequest.path("requestId").asText();
+      requests.validate(requestId, taskId);
+      assertThat(triggerAgain(id, taskId)).isEqualTo(requestId);
+      requests.collectionReady(requestId);
+      requests.state(requestId, "waiting", "工单已采集，等待空闲机器。");
+      assertThat(triggerAgain(id, taskId)).isEqualTo(requestId);
+      assertThat(triggerAgain(id, taskId)).isEqualTo(requestId);
+
+      requests.reservation(requestId);
+      String next = triggerAgain(id, taskId);
+      assertThat(next).isNotEqualTo(requestId);
+      requests.state(next, "empty", "没有待分配工单。");
+      assertThat(triggerAgain(id, taskId)).isNotIn(requestId, next);
       assertThat(
               jdbc.queryForList(
                   "SELECT DISTINCT spec_snapshot_id FROM codex_jira_requests WHERE task_definition_id=?",
@@ -554,6 +543,19 @@ class JiraDispatchIntegrationTest extends GroupedFixtureSupport {
     } finally {
       schedules.delete(id);
     }
+  }
+
+  private String triggerAgain(String ruleId, String taskId) {
+    jdbc.update(
+        "UPDATE codex_task_schedules SET next_at=? WHERE id=?",
+        Instant.now().minusSeconds(1),
+        ruleId);
+    var dispatch =
+        schedules.claimDispatches(ZonedDateTime.now(ZoneId.of("Asia/Shanghai")), 100).stream()
+            .filter(d -> d.taskId().equals(taskId))
+            .findFirst()
+            .orElseThrow();
+    return service.runScheduled(taskId, dispatch.token()).path("requestId").asText();
   }
 
   @Test

@@ -153,9 +153,10 @@ public class JiraRequestStore {
       for (var row : pending)
         if (scheduleValue.equals(row.get("schedule_json"))) return status(row.get("id").toString());
     } else if (scheduleValue != null) {
+      // 每日和间隔任务在等待采集或空闲机器时复用请求，不合并已预约或已建运行的请求。
       var waiting =
           jdbc.queryForList(
-              "SELECT id,schedule_json FROM codex_jira_requests WHERE task_definition_id=? AND awaiting_collection=TRUE AND spec_snapshot_id=? AND source='schedule' AND state IN ('pending','waiting') AND reservation_id IS NULL AND workflow_id IS NULL ORDER BY created_at FOR UPDATE",
+              "SELECT id,schedule_json FROM codex_jira_requests WHERE task_definition_id=? AND window_ends_at IS NULL AND spec_snapshot_id=? AND source='schedule' AND state IN ('pending','waiting') AND reservation_id IS NULL AND workflow_id IS NULL ORDER BY created_at FOR UPDATE",
               taskId,
               snapshotId);
       for (var row : waiting)
